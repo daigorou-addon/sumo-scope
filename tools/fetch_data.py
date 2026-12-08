@@ -323,6 +323,23 @@ if os.path.exists(_awards_path):
     with open(_awards_path, encoding="utf-8") as _f:
         _awards_cache = json.load(_f)
 
+# Previous run's highestRank per wrestler, from the rikishi_all.json
+# already on disk in OUT. A career highest is monotonic (once reached
+# it can never be un-reached), so the fetcher takes the better of the
+# freshly computed value and the stored one. This also preserves the
+# 2026-12-08 banzuke-scan backfill, whose banzuke-based derivation can
+# see fully-absent basho that a matches-based derivation cannot.
+_prev_highest = {}
+_prev_path = os.path.join(OUT, "rikishi_all.json")
+if os.path.exists(_prev_path):
+    try:
+        with open(_prev_path, encoding="utf-8") as _f:
+            for _k, _v in json.load(_f).items():
+                if _v.get("highestRank"):
+                    _prev_highest[str(_k)] = _v["highestRank"]
+    except Exception:
+        _prev_highest = {}
+
 
 def shikona_short(jp):
     """'大の里　泰輝' -> '大の里'; '栃武蔵(とちむさし)' -> '栃武蔵'"""
@@ -762,6 +779,37 @@ def main():
                 kept = extra + kept
         truncated = len(kept) < len(all_basho)
 
+        # Career highest rank: from the FULL by_basho table (before the
+        # display truncation above), earliest basho wins ties. The
+        # profile's currentRank is added as a candidate so a wrestler
+        # who is fully absent in the current basho still gets credit
+        # for the rank he holds. (A peak held only during a fully
+        # absent PAST basho is invisible to matches; that gap is why
+        # the stored value is merged in below -- see _prev_highest.
+        # The initial values came from the 2026-12-08 backfill, which
+        # scanned every banzuke back to 199303.)
+        best = None
+        for b in all_basho:
+            if b["rankValue"] is None:
+                continue
+            key = (b["rankValue"], b["bashoId"])
+            if best is None or key < best[0]:
+                best = (key, b["rank"])
+        cur_rank = prof.get("currentRank")
+        cur_val = rank_map.get(cur_rank) or rank_to_value(cur_rank)
+        if cur_rank and cur_val is not None:
+            key = (cur_val, BASHO)
+            if best is None or key < best[0]:
+                best = (key, cur_rank)
+        prev_rank = _prev_highest.get(str(rid))
+        prev_val = rank_map.get(prev_rank) or rank_to_value(prev_rank)
+        if prev_rank and prev_val is not None:
+            # bashoId unknown for the stored value; on a value tie keep
+            # the freshly computed (known-earliest) string.
+            if best is None or prev_val < best[0][0]:
+                best = ((prev_val, ""), prev_rank)
+        highest_rank = best[1] if best else None
+
         doc = {
             "profile": prof,
             "stats": stats,
@@ -774,6 +822,7 @@ def main():
                 "totalBashoInMatches": len(all_basho),
                 "keptBasho": len(kept),
             },
+            "highestRank": highest_rank,
             # awards (yusho / sansho / kinboshi) are built by
             # fetch_awards.py into awards.json at the project root;
             # re-merge here so a full re-fetch does not drop them.
