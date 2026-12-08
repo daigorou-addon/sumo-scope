@@ -1,0 +1,856 @@
+#!/usr/bin/env python3
+# SumoScope data fetcher (Python standard library only)
+# Fetches real data from Sumo-API and writes JSON under site/data/.
+# Requests are serial with a short interval; up to 4 retries per request.
+#
+# Coverage:
+# - banzuke (current + previous basho, all 6 divisions)
+# - hoshitori for ALL 6 divisions, pooled from every division's torikumi
+#   feed (cross-division bouts are filed under one feed). Makuuchi/Juryo
+#   wrestle every day, so a day without a bout is an absence ("a").
+#   Lower divisions wrestle only 7 bouts in 15 days, so a day without a
+#   bout is an empty cell ("n"); a wrestler with no bouts at all whose
+#   banzuke record is entirely "absent" is absent all basho ("a").
+#   Every division is cross-checked against the banzuke record[] arrays.
+# - rikishi pages for EVERY wrestler on the banzuke (all divisions):
+#   profile + career stats + matches (rank history / per-basho / kimarite).
+import datetime
+import json
+import os
+import re
+import sys
+import time
+import urllib.request
+import urllib.error
+
+BASE = "https://www.sumo-api.com/api"
+BASHO = "202611"
+PREV_BASHO = "202609"
+# Output directory. Default is unchanged (site/data next to this
+# script); SUMO_OUT_DIR redirects it, which the GitHub Actions layout
+# (data/ at the repository root, scripts under tools/) relies on.
+OUT = os.environ.get("SUMO_OUT_DIR") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "site", "data")
+
+# --- target basho selection -------------------------------------------------
+# The constants above stay the default. Two opt-in overrides exist for
+# unattended runs (GitHub Actions); with neither set, behaviour is
+# exactly what it has always been:
+#   SUMO_BASHO / SUMO_PREV_BASHO : pin the target basho explicitly
+#                                  (PREV defaults to the basho before
+#                                  the pinned one).
+#   SUMO_AUTO_BASHO=1            : probe the API for the newest basho
+#                                  whose banzuke is already published
+#                                  and target that one.
+BASHO_MONTHS = (1, 3, 5, 7, 9, 11)
+
+
+def _basho_step(year, month, delta):
+    idx = year * len(BASHO_MONTHS) + BASHO_MONTHS.index(month) + delta
+    return idx // len(BASHO_MONTHS), BASHO_MONTHS[idx % len(BASHO_MONTHS)]
+
+
+def _basho_prev_id(bid):
+    y, m = _basho_step(int(bid[:4]), int(bid[4:]), -1)
+    return f"{y}{m:02d}"
+
+
+def _probe_banzuke(bid):
+    """True when the API already serves a non-empty banzuke for bid.
+
+    A basho whose banzuke is not out yet still returns HTTP 200, with
+    east/west = null (verified against the real API for 202701/202703
+    on 2026-12-07), so presence must be judged by content, not status.
+    """
+    url = f"{BASE}/basho/{bid}/banzuke/makuuchi"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "SumoScope-build/1.0"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            data = json.load(r)
+    except Exception:
+        return False
+    return bool(data.get("east") or data.get("west"))
+
+
+def detect_latest_basho(today=None):
+    """Newest basho id whose banzuke is already published.
+
+    The banzuke for the next basho appears weeks before that basho
+    starts (the 202701 banzuke is announced on 2026-12-21), so the
+    scan starts one basho ahead of the calendar and walks back.
+    """
+    today = today or datetime.date.today()
+    future = [m for m in BASHO_MONTHS if m >= today.month]
+    if future:
+        cy, cm = today.year, future[0]
+    else:
+        cy, cm = today.year + 1, BASHO_MONTHS[0]
+    y, m = _basho_step(cy, cm, +1)
+    for _ in range(14):
+        bid = f"{y}{m:02d}"
+        if _probe_banzuke(bid):
+            return bid
+        y, m = _basho_step(y, m, -1)
+    raise RuntimeError("no basho with a published banzuke found")
+
+
+def detect_prev_basho(bid):
+    """The basho right before bid that also has a published banzuke."""
+    y, m = int(bid[:4]), int(bid[4:])
+    for _ in range(6):
+        y, m = _basho_step(y, m, -1)
+        cand = f"{y}{m:02d}"
+        if _probe_banzuke(cand):
+            return cand
+    raise RuntimeError(f"no previous basho found before {bid}")
+
+
+def resolve_targets():
+    """Apply the opt-in basho overrides above to the module globals.
+
+    Called at the top of main() / hoshitori_only(). With no relevant
+    environment variables set, the constants are used untouched.
+    """
+    global BASHO, PREV_BASHO
+    pinned = os.environ.get("SUMO_BASHO")
+    if pinned:
+        BASHO = pinned
+        PREV_BASHO = os.environ.get("SUMO_PREV_BASHO") or _basho_prev_id(pinned)
+    elif os.environ.get("SUMO_AUTO_BASHO"):
+        BASHO = detect_latest_basho()
+        PREV_BASHO = detect_prev_basho(BASHO)
+        print(f"auto-detected basho: {BASHO} (previous: {PREV_BASHO})")
+DIVISIONS = ["makuuchi", "juryo", "makushita", "sandanme", "jonidan", "jonokuchi"]
+DAILY_DIVISIONS = ("makuuchi", "juryo")  # wrestle all 15 days
+HISTORY_FROM = "202201"  # rank-history window: last 5 years + debut basho
+INTERVAL = 0.25
+
+def get(path, retries=4):
+    # Retry policy, hardened for unattended (GitHub Actions) runs.
+    # A full run makes ~1,900 requests, and local mock runs on
+    # 2026-12-07 twice died ~30 minutes in when ONE request hit a
+    # multi-minute stall: run 1 lost a /stats request on all 3
+    # attempts, run 2 lost /rikishi/9087 on all 5 attempts (the
+    # endpoint answered in 1.2s when probed afterwards, so the stall
+    # is transient and sits somewhere on the API/network path after
+    # sustained requesting). So: one round of retries with growing
+    # backoff, then -- if the round is exhausted -- a 120-second pause
+    # and one final round, so a stall of several minutes still does
+    # not kill the run. Success-path behaviour (interval, payload) is
+    # unchanged; a genuinely dead endpoint still raises after both
+    # rounds, which fails the run without committing anything.
+    url = BASE + path
+    last_exc = None
+    for round_ in range(2):
+        if round_:
+            print(f"  long pause (120s) before final retry round for {path}",
+                  file=sys.stderr)
+            time.sleep(120)
+        for attempt in range(retries + 1):
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "SumoScope-build/1.0"})
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    data = json.load(r)
+                time.sleep(INTERVAL)
+                return data
+            except Exception as e:
+                last_exc = e
+                if attempt == retries:
+                    break
+                print(f"  retry {attempt+1} for {path}: {e}", file=sys.stderr)
+                time.sleep(1.0 * (attempt + 1))
+    raise last_exc
+
+
+def save(name, obj):
+    p = os.path.join(OUT, name)
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, separators=(",", ":"))
+    print("saved", name)
+
+
+def build_dataset_js():
+    """Bundle every saved JSON into data/dataset.js (window.SUMO_DATA).
+
+    Mirrors MLBScopeJAPAN's two-tier loading: pages normally fetch the
+    .json files, but when opened via file:// (unzipped preview) fetch
+    fails and common.js falls back to this single script file, which
+    must carry exactly the same data.
+    """
+    def load(name):
+        with open(os.path.join(OUT, name), encoding="utf-8") as f:
+            return json.load(f)
+
+    rikishi = load("rikishi_all.json")
+    torikumi = None
+    if os.path.exists(os.path.join(OUT, "torikumi.json")):
+        torikumi = load("torikumi.json")
+    data = {
+        "basho": load("basho.json"),
+        "banzuke": load("banzuke.json"),
+        "race": load("race.json"),
+        "hoshitori": load("hoshitori.json"),
+        "rikishi": rikishi,
+        "torikumi": torikumi,
+    }
+    p = os.path.join(OUT, "dataset.js")
+    with open(p, "w", encoding="utf-8") as f:
+        f.write("window.SUMO_DATA = ")
+        json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+        f.write(";\n")
+    print(f"saved dataset.js ({len(rikishi)} rikishi)")
+
+
+SITE_BASE = "https://daigorou-addon.github.io/sumo-scope"
+
+
+def build_sitemap():
+    """Write site/sitemap.xml (site root, next to the HTML pages).
+
+    The 4 static pages plus one rikishi.html?id=<id> URL per wrestler
+    in data/rikishi_all.json, in numeric id order. Regenerated on every
+    fetch run so the listed lineup always matches the current banzuke
+    (wrestlers join/retire between basho; a hand-made sitemap would go
+    stale). Format matches the sitemap first shipped with the site:
+    XML declaration + urlset, one <url><loc> line per URL, loc only.
+    """
+    with open(os.path.join(OUT, "rikishi_all.json"), encoding="utf-8") as f:
+        ids = sorted(int(k) for k in json.load(f))
+    urls = [
+        SITE_BASE + "/",
+        SITE_BASE + "/banzuke.html",
+        SITE_BASE + "/terms.html",
+        SITE_BASE + "/privacy.html",
+    ]
+    urls += [f"{SITE_BASE}/rikishi.html?id={rid}" for rid in ids]
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+    ]
+    lines += [f"  <url><loc>{u}</loc></url>" for u in urls]
+    lines.append("</urlset>")
+    p = os.path.join(os.path.dirname(OUT), "sitemap.xml")
+    with open(p, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    print(f"saved sitemap.xml ({len(urls)} urls)")
+
+
+def fetch_torikumi_day(day):
+    """One day's bouts in ALL 6 divisions from the API, converted to
+    the slim torikumi.json shape: {eastId, westId, winnerId, kimarite}.
+
+    The URL path takes the lowercase division key (makuuchi, juryo,
+    makushita, sandanme, jonidan, jonokuchi -- the same keys used in
+    the saved JSON); the response's own "division" field is the
+    capitalised form ("Makuuchi" etc.). Verified against the real API
+    for all 6 divisions (202611 day 8: 21/13/30/39/47/7 bouts).
+    All divisions are fetched, not just makuuchi+juryo, because the
+    banzuke page pre-fills the upcoming opponent into the unified
+    table for every division.
+
+    Verified against the real API (202611 day 8): each match carries
+    id / bashoId / division / day / matchNo / eastId / eastShikona /
+    eastRank / westId / westShikona / westRank / kimarite (romaji key,
+    e.g. "oshidashi") / winnerId / winnerEn / winnerJp. The API order
+    (matchNo ascending) is the actual bout order -- lowest ranks first,
+    the musubi (final bout) last -- so it is kept as the display order.
+    A day whose bouts are not filed yet returns an empty list.
+    winnerId is an int for decided bouts and null while undecided;
+    kimarite is the winner's technique key ("" while undecided). The
+    UI translates the key to Japanese via its KIMARITE_JP dictionary,
+    so the key is passed through unchanged.
+    """
+    divisions = {}
+    for div in DIVISIONS:
+        t = get(f"/basho/{BASHO}/torikumi/{div}/{day}")
+        matches = t.get("torikumi") or []
+        out = []
+        for m in sorted(matches, key=lambda x: x.get("matchNo") or 0):
+            wid = m.get("winnerId")
+            out.append({
+                "eastId": m.get("eastId"),
+                "westId": m.get("westId"),
+                "winnerId": wid if wid else None,
+                "kimarite": m.get("kimarite") or None,
+            })
+        divisions[div] = out
+    return divisions
+
+
+def build_torikumi():
+    """Write data/torikumi.json for the day the site should show
+    (top page's "today's bouts" while live; the banzuke page's
+    opponent pre-fill for the same day in every division).
+
+    The day follows the basho state saved in basho.json (the same
+    status / daysCompleted the rest of the site uses):
+    - live: the upcoming day (daysCompleted + 1, capped at 15). If the
+      API has no bouts for it yet (they are filed the day before, at a
+      time not visible from here), fall back to the last completed day
+      so the section still shows real bouts.
+    - upcoming: day 1, if the API already has it; otherwise day 1 with
+      empty divisions (the UI hides the section, no error).
+    - finished: day 15. The top page only reads torikumi.json while
+      live, and on the banzuke page every day-15 cell already has a
+      result record, so the opponent pre-fill changes nothing there;
+      generating it keeps the file (and the dataset.js copy) complete
+      and consistent for the finished basho.
+    """
+    with open(os.path.join(OUT, "basho.json"), encoding="utf-8") as f:
+        basho = json.load(f)
+    status = basho.get("status") or "finished"
+    days_done = basho.get("daysCompleted") or 0
+    if status == "live":
+        day = min(days_done + 1, 15)
+    elif status == "upcoming":
+        day = 1
+    else:
+        day = 15
+    divisions = fetch_torikumi_day(day)
+    if status == "live" and day > days_done and not any(divisions.values()):
+        print(f"torikumi day {day}: no bouts on the API yet, "
+              f"falling back to day {days_done}")
+        day = days_done
+        divisions = fetch_torikumi_day(day)
+    save("torikumi.json", {"bashoId": BASHO, "day": day, "divisions": divisions})
+    counts = {d: len(v) for d, v in divisions.items()}
+    print(f"torikumi day {day}: {counts}")
+
+
+_awards_cache = {}
+_awards_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "awards.json")
+if os.path.exists(_awards_path):
+    with open(_awards_path, encoding="utf-8") as _f:
+        _awards_cache = json.load(_f)
+
+
+def shikona_short(jp):
+    """'大の里　泰輝' -> '大の里'; '栃武蔵(とちむさし)' -> '栃武蔵'"""
+    if not jp:
+        return ""
+    s = jp.split("　")[0].split(" ")[0]
+    s = s.split("(")[0].split("（")[0]
+    return s.strip()
+
+
+# rank string -> rankValue, formula fallback matching the banzuke rankValue system
+RANK_BASE = {
+    "Yokozuna": 100, "Ozeki": 200, "Sekiwake": 300, "Komusubi": 400,
+    "Maegashira": 500, "Juryo": 600, "Makushita": 700, "Sandanme": 800,
+    "Jonidan": 900, "Jonokuchi": 1000,
+}
+
+
+def rank_to_value(rank_str):
+    if not rank_str:
+        return None
+    m = re.match(r"^([A-Za-z]+)\s+(\d+)", rank_str.strip())
+    if not m or m.group(1) not in RANK_BASE:
+        return None
+    return RANK_BASE[m.group(1)] + int(m.group(2))
+
+
+RANK_DIVISION = {
+    "Yokozuna": "Makuuchi", "Ozeki": "Makuuchi", "Sekiwake": "Makuuchi",
+    "Komusubi": "Makuuchi", "Maegashira": "Makuuchi", "Juryo": "Juryo",
+    "Makushita": "Makushita", "Sandanme": "Sandanme", "Jonidan": "Jonidan",
+    "Jonokuchi": "Jonokuchi",
+}
+
+
+def rank_to_division(rank_str):
+    """The wrestler's OWN division for a basho, derived from his rank.
+
+    Never take the division from a match record: a bout's "division"
+    is the feed it was filed under, and cross-division bouts are filed
+    under the higher division -- a Makushita 1 wrestler who fought a
+    Juryo opponent was otherwise labelled "Juryo" for the whole basho
+    (482 basho entries across the 593 current wrestlers were wrong
+    this way, found 2026-12-08). The rank in a match record is the
+    wrestler's own and is constant within a basho, so it is the
+    authoritative source for his division.
+    """
+    if not rank_str:
+        return None
+    return RANK_DIVISION.get(rank_str.strip().split(" ")[0])
+
+
+def build_hoshitori(banzuke, name_jp, raw_records):
+    """Build hoshitori for all divisions from the torikumi feeds.
+
+    Returns (hoshitori, race, torikumi_counts). Cells are pooled across
+    ALL division feeds: a cross-division bout is filed under one feed
+    only (usually the higher division's). Cross-checked per division
+    against the banzuke record[] arrays (bout sequence + absence count).
+    """
+    pool = {}  # rikishiID -> {day: cell}
+    playoffs = {div: [] for div in DIVISIONS}
+    race = {}
+    torikumi_counts = {}
+    last_day = 0  # last day (1..15) with at least one decided bout
+
+    for div in DIVISIONS:
+        per_rikishi = {}
+        total_matches = 0
+        for day in range(1, 17):
+            t = get(f"/basho/{BASHO}/torikumi/{div}/{day}")
+            matches = t.get("torikumi") or []
+            if day <= 15:
+                total_matches += len(matches)
+                if any(m.get("winnerId") is not None for m in matches):
+                    last_day = max(last_day, day)
+            for m in matches:
+                wid = m.get("winnerId")
+                eid, wid2 = m.get("eastId"), m.get("westId")
+                if eid is None or wid2 is None or wid is None:
+                    continue
+                loser = wid2 if wid == eid else eid
+                if day <= 15 and div in DAILY_DIVISIONS:
+                    per_rikishi.setdefault(wid, [0] * 15)
+                    for d in range(day - 1, 15):
+                        per_rikishi[wid][d] += 1
+                # A second, different bout on the same day is a playoff
+                # (yusho kettei-sen), as is anything filed on "day 16".
+                dup = False
+                if day <= 15:
+                    for rid, oid in ((eid, wid2), (wid2, eid)):
+                        prev = pool.get(rid, {}).get(day)
+                        if prev is not None and prev.get("opp") != oid:
+                            dup = True
+                if day >= 16 or dup:
+                    playoffs[div].append({
+                        "winnerId": wid, "winner": name_jp.get(wid, m.get("winnerEn") or ""),
+                        "loserId": loser,
+                        "loser": name_jp.get(loser, (m.get("westShikona") if loser == wid2 else m.get("eastShikona")) or ""),
+                        "kimarite": m.get("kimarite") or "",
+                    })
+                    continue
+                kim = m.get("kimarite") or ""
+                for rid, oid in ((eid, wid2), (wid2, eid)):
+                    pool.setdefault(rid, {})[day] = {
+                        "r": "w" if rid == wid else "l",
+                        "opp": oid,
+                        "oppName": name_jp.get(oid, (m.get("westShikona") if oid == wid2 else m.get("eastShikona")) or ""),
+                        "kim": kim,
+                        "fusen": kim == "fusen",
+                    }
+        if div in DAILY_DIVISIONS:
+            race[div] = {str(k): v for k, v in per_rikishi.items()}
+        torikumi_counts[div] = total_matches
+        print(f"torikumi {div}: {total_matches} matches, {len(playoffs[div])} playoff(s)")
+
+    # Trim the flat tail of the race series: during a live basho the
+    # cumulative arrays are only meaningful up to the last completed day.
+    for _div in race:
+        race[_div] = {k: v[:last_day] for k, v in race[_div].items()}
+    print(f"last completed day: {last_day}")
+
+    res_map = {"win": ("w", False), "loss": ("l", False),
+               "fusen win": ("w", True), "fusen loss": ("l", True)}
+    hoshitori = {"bashoId": BASHO, "divisions": {}}
+    for div in DIVISIONS:
+        entries = []
+        for side in ("east", "west"):
+            for e in banzuke[div][side]:
+                entries.append((e, 0 if side == "east" else 1))
+        entries.sort(key=lambda x: (x[0]["rankValue"], x[1]))
+        rows = []
+        for e, _s in entries:
+            rid = e["id"]
+            rec = raw_records.get(rid) or []
+            rec_absent = sum(1 for r in rec if r.get("result") == "absent")
+            my = pool.get(rid, {})
+            full_absent = (not my) and len(rec) == 15 and rec_absent == 15
+            cells = []
+            w = l = a = 0
+            for day in range(1, 16):
+                c = my.get(day)
+                if day > last_day:
+                    # Not wrestled yet (basho in progress): empty cell,
+                    # never an absence.
+                    cells.append({"r": "n"})
+                elif c is not None:
+                    cells.append(c)
+                    if c["r"] == "w":
+                        w += 1
+                    else:
+                        l += 1
+                elif div in DAILY_DIVISIONS or full_absent:
+                    cells.append({"r": "a"})
+                    a += 1
+                else:
+                    cells.append({"r": "n"})
+            rows.append({
+                "id": rid, "shikona": e["shikona"], "shikonaEn": e["shikonaEn"],
+                "rank": e["rank"], "rankValue": e["rankValue"],
+                "wins": w, "losses": l, "absences": a, "cells": cells,
+            })
+        hoshitori["divisions"][div] = {"rows": rows, "playoffs": playoffs[div]}
+
+        # cross-check: bout sequence (result + opponent + fusen) and the
+        # number of non-bout days must agree with the banzuke record[].
+        mism = 0
+        checked = 0
+        for row in rows:
+            rec = raw_records.get(row["id"]) or []
+            if len(rec) != 15:
+                print(f"  XCHECK {div} id={row['id']}: record length {len(rec)} != 15")
+                continue
+            seq = [r for r in rec if r.get("result") != "absent"]
+            bout_cells = [c for c in row["cells"] if c["r"] in ("w", "l")]
+            if len(seq) != len(bout_cells):
+                mism += 1
+                print(f"  XCHECK {div} id={row['id']}: {len(bout_cells)} bout cells vs {len(seq)} record bouts")
+                continue
+            for r, got in zip(seq, bout_cells):
+                exp_r, exp_f = res_map.get(r.get("result"), ("?", None))
+                checked += 1
+                ok = got["r"] == exp_r and got.get("fusen", False) == exp_f \
+                    and got.get("opp") == r.get("opponentID")
+                if not ok:
+                    mism += 1
+                    if mism <= 5:
+                        print(f"  XCHECK mismatch {div} id={row['id']}: record={r} vs cell={got}")
+            n_absent_rec = sum(1 for r in rec if r.get("result") == "absent")
+            if n_absent_rec != 15 - len(bout_cells):
+                mism += 1
+                print(f"  XCHECK {div} id={row['id']}: record absent {n_absent_rec} != {15 - len(bout_cells)}")
+        print(f"  XCHECK {div}: {checked} bout cells checked, {mism} mismatches")
+    return hoshitori, race, torikumi_counts, last_day
+
+
+def basho_status(last_day):
+    """(status, daysCompleted) from the last day with decided bouts."""
+    if last_day >= 15:
+        return "finished", 15
+    if last_day <= 0:
+        return "upcoming", 0
+    return "live", last_day
+
+
+def apply_hoshitori_totals(banzuke, hoshitori):
+    """Overwrite wins/losses/absences in banzuke with the hoshitori
+    aggregation (fusen win = win, fusen loss = loss), so the two data
+    files can never disagree. Returns (checked, mismatches_before)."""
+    totals = {}
+    for div, dobj in hoshitori["divisions"].items():
+        for row in dobj["rows"]:
+            totals[row["id"]] = (row["wins"], row["losses"], row["absences"])
+    checked = 0
+    mism = 0
+    for div, sides in banzuke.items():
+        for side in ("east", "west"):
+            for e in sides[side]:
+                t = totals.get(e["id"])
+                if t is None:
+                    continue
+                checked += 1
+                if (e["wins"], e["losses"], e["absences"]) != t:
+                    mism += 1
+                e["wins"], e["losses"], e["absences"] = t
+    print(f"banzuke totals overwritten from hoshitori: {checked} wrestlers, {mism} differed")
+    return checked, mism
+
+
+def check_banzuke_counts(banzuke, source):
+    """Guardian check: every wrestler on the banzuke must reach the table.
+
+    The banzuke table pairs east/west by rankValue. If one side ever
+    carries two wrestlers with the same rankValue (which the API does
+    return for some past basho), a naive rankValue-keyed pairing would
+    silently overwrite one of them and he would vanish from the table.
+    The renderer now keeps duplicates as extra same-label rows, but the
+    anomaly itself must never pass unnoticed: warn (stderr) whenever a
+    duplicate (side, rankValue) group or a duplicated rikishi id appears,
+    and whenever a simulated pairing would show fewer wrestlers than the
+    banzuke holds. Prints nothing when everything is consistent, so
+    normal runs stay quiet. Returns the list of problem strings.
+    """
+    problems = []
+    for div, sides in banzuke.items():
+        total = 0
+        shown = 0
+        seen_ids = set()
+        by_side_val = {}
+        for side in ("east", "west"):
+            rows = sides.get(side) or []
+            total += len(rows)
+            for e in rows:
+                if e["id"] in seen_ids:
+                    problems.append(
+                        f"{div}: rikishi id {e['id']} ({e.get('shikona')}) "
+                        f"appears more than once in the division")
+                seen_ids.add(e["id"])
+                by_side_val.setdefault((side, e["rankValue"]), []).append(e)
+        for (side, val), group in sorted(by_side_val.items()):
+            if len(group) > 1:
+                who = ", ".join(
+                    f"{g.get('shikona')} (id {g['id']}, {g.get('rank')})" for g in group)
+                problems.append(
+                    f"{div} {side}: {len(group)} wrestlers share rankValue {val}: {who}")
+        # simulate the table pairing: one row per rankValue, paired by
+        # position inside the rankValue group; count placed wrestlers.
+        vals = {v for (_s, v) in by_side_val}
+        for val in vals:
+            shown += len(by_side_val.get(("east", val), []))
+            shown += len(by_side_val.get(("west", val), []))
+        if shown != total:
+            problems.append(
+                f"{div}: banzuke holds {total} wrestlers but the table "
+                f"would show {shown}")
+    for p in problems:
+        print(f"  WARN banzuke check [{source}]: {p}", file=sys.stderr)
+    return problems
+
+
+def fetch_banzuke_slim(basho_id, keep_records_for=None):
+    """Slim banzuke for one basho. Returns (slim, raw_records)."""
+    out = {}
+    raw_records = {}
+    for div in DIVISIONS:
+        bz = get(f"/basho/{basho_id}/banzuke/{div}")
+        slim = {}
+        for side in ("east", "west"):
+            rows = []
+            for e in bz.get(side, []):
+                if keep_records_for and basho_id == keep_records_for:
+                    raw_records[e["rikishiID"]] = e.get("record") or []
+                rec = e.get("record") or []
+                wins = sum(1 for r in rec if r.get("result") == "win")
+                losses = sum(1 for r in rec if r.get("result") == "loss")
+                absences = sum(1 for r in rec if r.get("result") not in ("win", "loss"))
+                rows.append({
+                    "id": e["rikishiID"],
+                    "shikona": shikona_short(e.get("shikonaJp")),
+                    "shikonaEn": e.get("shikonaEn"),
+                    "rank": e["rank"],
+                    "rankValue": e["rankValue"],
+                    "wins": wins, "losses": losses, "absences": absences,
+                })
+            slim[side] = rows
+        out[div] = slim
+        print(f"banzuke {basho_id} {div}: E{len(slim['east'])} W{len(slim['west'])}")
+    check_banzuke_counts(out, f"basho {basho_id}")
+    return out, raw_records
+
+
+def build_results(basho, banzuke, raw_records, name_jp):
+    """Torikumi-derived data: hoshitori + race, with banzuke totals and
+    the basho state (finished / live / upcoming) reconciled and saved."""
+    hoshitori, race, torikumi_counts, last_day = build_hoshitori(banzuke, name_jp, raw_records)
+    apply_hoshitori_totals(banzuke, hoshitori)
+    status, days_done = basho_status(last_day)
+    basho["status"] = status
+    basho["daysCompleted"] = days_done
+    print(f"basho state: {status}, {days_done} day(s) completed")
+    save("basho.json", basho)
+    save("banzuke.json", banzuke)
+    save("race.json", {"bashoId": BASHO, "divisions": race, "matchCounts": torikumi_counts})
+    save("hoshitori.json", hoshitori)
+    return hoshitori, race
+
+
+def main():
+    resolve_targets()
+    # ---- basho meta (saved later, once the state is known) ----
+    basho = get(f"/basho/{BASHO}")
+    if basho.get("date") != BASHO:
+        # A freshly announced basho can briefly serve a stub meta
+        # (date="") alongside its banzuke; the id we targeted is the
+        # authoritative date, everything else is kept as served.
+        basho["date"] = BASHO
+
+    # ---- banzuke: current + previous (for movement) ----
+    rank_map = {}  # authoritative rank string -> rankValue from real banzuke data
+    banzuke, raw_records = fetch_banzuke_slim(BASHO, keep_records_for=BASHO)
+    prev_banzuke, _ = fetch_banzuke_slim(PREV_BASHO)
+    for bz in (banzuke, prev_banzuke):
+        for div, sides in bz.items():
+            for side in ("east", "west"):
+                for e in sides[side]:
+                    rank_map[e["rank"]] = e["rankValue"]
+
+    # previous rank lookup across all divisions of the previous basho
+    prev_rank = {}
+    for div, sides in prev_banzuke.items():
+        for side in ("east", "west"):
+            for e in sides[side]:
+                prev_rank[e["id"]] = {"rank": e["rank"], "rankValue": e["rankValue"], "division": div}
+    for div, sides in banzuke.items():
+        for side in ("east", "west"):
+            for e in sides[side]:
+                p = prev_rank.get(e["id"])
+                if p:
+                    e["prevRank"] = p["rank"]
+                    e["prevRankValue"] = p["rankValue"]
+                    e["prevDivision"] = p["division"]
+    # banzuke.json itself is saved by build_results(), after its
+    # wins/losses/absences have been overwritten from the hoshitori.
+
+    # id -> Japanese short shikona, from the banzuke of all divisions
+    name_jp = {}
+    all_ids = []
+    for _div, _sides in banzuke.items():
+        for _side in ("east", "west"):
+            for _e in _sides[_side]:
+                name_jp[_e["id"]] = _e["shikona"]
+                all_ids.append(_e["id"])
+    all_ids = sorted(set(all_ids))
+    print(f"wrestlers on banzuke: {len(all_ids)}")
+
+    # ---- torikumi: race (makuuchi/juryo) + hoshitori (all divisions) ----
+    build_results(basho, banzuke, raw_records, name_jp)
+
+    # ---- rikishi pages: EVERY wrestler on the banzuke ----
+    # Docs are collected and written as ONE bundled file
+    # (data/rikishi_all.json, id -> doc) instead of one file per
+    # wrestler, so the site stays at a handful of files to upload.
+    index = []
+    rikishi_docs = {}
+    for n, rid in enumerate(all_ids, 1):
+        prof = get(f"/rikishi/{rid}")
+        stats = get(f"/rikishi/{rid}/stats")
+        mdata = get(f"/rikishi/{rid}/matches")
+        records = mdata.get("records") or []
+        if mdata.get("total") and mdata["total"] != len(records):
+            print(f"  WARN id={rid}: matches total {mdata['total']} != records {len(records)}")
+
+        by_basho = {}
+        kim_win = {}
+        kim_loss = {}
+        for m in records:
+            bid = m.get("bashoId")
+            if not bid or m.get("division") == "Mae-zumo":
+                # Mae-zumo is pre-banzuke exhibition: no rank exists, exclude from history
+                continue
+            is_east = m.get("eastId") == rid
+            my_rank = m.get("eastRank") if is_east else m.get("westRank")
+            won = m.get("winnerId") == rid
+            kim = m.get("kimarite") or "unknown"
+            if won:
+                kim_win[kim] = kim_win.get(kim, 0) + 1
+            else:
+                kim_loss[kim] = kim_loss.get(kim, 0) + 1
+            b = by_basho.setdefault(bid, {
+                "bashoId": bid, "division": rank_to_division(my_rank) or m.get("division"),
+                "rank": my_rank, "rankValue": rank_map.get(my_rank) or rank_to_value(my_rank),
+                "wins": 0, "losses": 0,
+            })
+            if (m.get("day") or 0) > 15:
+                # Playoff (kettei-sen): not part of the 15-day record.
+                # Kept separately so wins/losses match the hoshitori (15 days).
+                opp_id = m.get("westId") if is_east else m.get("eastId")
+                opp_en = m.get("westShikona") if is_east else m.get("eastShikona")
+                b.setdefault("playoff", []).append({
+                    "oppId": opp_id,
+                    "opp": name_jp.get(opp_id) or opp_en or "",
+                    "result": "win" if won else "loss",
+                    "kimarite": kim,
+                })
+                continue
+            if won:
+                b["wins"] += 1
+            else:
+                b["losses"] += 1
+
+        all_basho = sorted(by_basho.values(), key=lambda x: x["bashoId"])
+        debut = (prof.get("debut") or "")
+        kept = [b for b in all_basho if b["bashoId"] >= HISTORY_FROM]
+        if debut and debut < HISTORY_FROM:
+            extra = [b for b in all_basho if b["bashoId"] == debut]
+            if extra and extra[0] not in kept:
+                kept = extra + kept
+        truncated = len(kept) < len(all_basho)
+
+        doc = {
+            "profile": prof,
+            "stats": stats,
+            "rankHistory": kept,
+            "bashoResults": list(reversed(kept)),
+            "kimariteWin": kim_win,
+            "kimariteLoss": kim_loss,
+            "historyNote": {
+                "from": HISTORY_FROM, "truncated": truncated,
+                "totalBashoInMatches": len(all_basho),
+                "keptBasho": len(kept),
+            },
+            # awards (yusho / sansho / kinboshi) are built by
+            # fetch_awards.py into awards.json at the project root;
+            # re-merge here so a full re-fetch does not drop them.
+            # Kept LAST in the doc: fetch_awards.py appends the key at
+            # the end and fetch_resume.py builds docs without it, so
+            # this order keeps rikishi_all.json byte-stable no matter
+            # which of the three tools wrote it last (a different order
+            # would surface as a phantom one-line diff on every
+            # unattended run after an awards refresh).
+            **({"awards": _awards_cache[str(rid)]} if str(rid) in _awards_cache else {}),
+        }
+        rikishi_docs[str(rid)] = doc
+        index.append({
+            "id": rid,
+            "shikona": shikona_short(prof.get("shikonaJp")),
+            "shikonaEn": prof.get("shikonaEn"),
+            "currentRank": prof.get("currentRank"),
+            "heya": prof.get("heya"),
+        })
+        if n % 50 == 0:
+            print(f"  rikishi progress: {n}/{len(all_ids)}")
+    save("rikishi_all.json", rikishi_docs)
+    build_torikumi()
+    build_dataset_js()
+    build_sitemap()
+    print("done")
+
+
+def hoshitori_only():
+    """Rebuild the torikumi-derived data (basho state, banzuke totals,
+    race, hoshitori) without touching the rikishi data
+    (data/rikishi_all.json)."""
+    resolve_targets()
+    basho = get(f"/basho/{BASHO}")
+    if basho.get("date") != BASHO:
+        basho["date"] = BASHO
+    banzuke, raw_records = fetch_banzuke_slim(BASHO, keep_records_for=BASHO)
+    prev_banzuke, _ = fetch_banzuke_slim(PREV_BASHO)
+    prev_rank = {}
+    for div, sides in prev_banzuke.items():
+        for side in ("east", "west"):
+            for e in sides[side]:
+                prev_rank[e["id"]] = {"rank": e["rank"], "rankValue": e["rankValue"], "division": div}
+    for div, sides in banzuke.items():
+        for side in ("east", "west"):
+            for e in sides[side]:
+                p = prev_rank.get(e["id"])
+                if p:
+                    e["prevRank"] = p["rank"]
+                    e["prevRankValue"] = p["rankValue"]
+                    e["prevDivision"] = p["division"]
+    name_jp = {}
+    for _div, _sides in banzuke.items():
+        for _side in ("east", "west"):
+            for _e in _sides[_side]:
+                name_jp[_e["id"]] = _e["shikona"]
+    build_results(basho, banzuke, raw_records, name_jp)
+    build_torikumi()
+    build_dataset_js()
+    build_sitemap()
+    print("hoshitori-only done")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--detect-basho":
+        # Print "<latest> <previous>" basho ids (banzuke published) and
+        # exit; used by the automation to report/verify its target.
+        _latest = detect_latest_basho()
+        print(f"{_latest} {detect_prev_basho(_latest)}")
+    elif len(sys.argv) > 1 and sys.argv[1] == "--dataset-only":
+        # Rebuild only the derived files (data/dataset.js, sitemap.xml)
+        # from the JSON already on disk; no API requests.
+        with open(os.path.join(OUT, "banzuke.json"), encoding="utf-8") as f:
+            check_banzuke_counts(json.load(f), "--dataset-only (banzuke.json on disk)")
+        build_dataset_js()
+        build_sitemap()
+    elif len(sys.argv) > 1 and sys.argv[1] == "--hoshitori-only":
+        hoshitori_only()
+    else:
+        main()
