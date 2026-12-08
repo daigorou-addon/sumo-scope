@@ -2,6 +2,22 @@
 initChrome("rikishi");
 var id = new URLSearchParams(location.search).get("id");
 
+/* 段の並びと、番付名から段を割り出す表（データ上の division が昇進先の段になっている場所があるため、表示は番付名を優先する） */
+var DIV_ORDER = ["Makuuchi", "Juryo", "Makushita", "Sandanme", "Jonidan", "Jonokuchi"];
+var RANK_DIV = { Yokozuna: "Makuuchi", Ozeki: "Makuuchi", Sekiwake: "Makuuchi", Komusubi: "Makuuchi", Maegashira: "Makuuchi",
+  Juryo: "Juryo", Makushita: "Makushita", Sandanme: "Sandanme", Jonidan: "Jonidan", Jonokuchi: "Jonokuchi" };
+function bashoDiv(b) { return RANK_DIV[String(b.rank || "").split(" ")[0]] || b.division; }
+function yushoText(st) {
+  var by = st.yushoByDivision, parts = [];
+  if (by) DIV_ORDER.forEach(function (k) { if (by[k] > 0) parts.push(divLabel(k) + " " + by[k]); });
+  return parts.length ? parts.join(" / ") : st.yusho;
+}
+/* 休場数は、15日制（幕内・十両）または7番制（幕下以下）の取組数から、勝ち負けを引いて求める */
+function bashoAbsences(b) {
+  var dv = bashoDiv(b), expected = (dv === "Makuuchi" || dv === "Juryo") ? 15 : 7;
+  return Math.max(0, expected - b.wins - b.losses);
+}
+
 function row(k, v) { return "<tr><th style='width:38%'>" + esc(k) + "</th><td>" + esc(v) + "</td></tr>"; }
 function bars(obj, elId, isWin) {
   var all = Object.keys(obj).map(function (k) { return [k, obj[k]]; })
@@ -109,7 +125,7 @@ if (!id) {
       row(t("totalWins"), st.totalWins) +
       row(t("totalLosses"), st.totalLosses) +
       row(t("totalAbsences"), st.totalAbsences) +
-      row(t("yushoCount"), st.yusho) +
+      row(t("yushoCount"), yushoText(st)) +
       row(t("bashoCount"), st.basho) +
       row(t("sansho") || "三賞", (st.sansho ? t("shukun") + " " + (st.sansho["Shukun-sho"] || 0) + " / " + t("kanto") + " " + (st.sansho["Kanto-sho"] || 0) + " / " + t("gino") + " " + (st.sansho["Gino-sho"] || 0) : ""));
     var aw = doc.awards;
@@ -146,14 +162,15 @@ if (!id) {
     }
     var tb = document.querySelector("#bashoTable tbody");
     tb.innerHTML = doc.bashoResults.map(function (b) {
-      var rec = b.wins + "–" + b.losses;
+      var ab = bashoAbsences(b);
+      var rec = b.wins + "–" + b.losses + (ab > 0 ? "–" + ab : "");
       if (b.playoff && b.playoff.length) {
         rec += '<div class="bz-meta">' + esc(t("playoffShort")) + "：" + b.playoff.map(function (p) {
           var win = p.result === "win";
           return starHtml(win) + " " + esc(p.opp) + "（" + esc(kimLabel(p.kimarite, win)) + "）";
         }).join("、") + "</div>";
       }
-      return "<tr><td>" + esc(bashoLabel(b.bashoId)) + "</td><td>" + esc(divLabel(b.division)) +
+      return "<tr><td>" + esc(bashoLabel(b.bashoId)) + "</td><td>" + esc(divLabel(bashoDiv(b))) +
         "</td><td>" + esc(rankLabel(b.rank)) + '</td><td class="num">' + rec + "</td></tr>";
     }).join("");
     bars(doc.kimariteWin, "kimWin", true);
