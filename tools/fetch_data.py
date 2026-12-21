@@ -14,6 +14,15 @@
 #   Every division is cross-checked against the banzuke record[] arrays.
 # - rikishi pages for EVERY wrestler on the banzuke (all divisions):
 #   profile + career stats + matches (rank history / per-basho / kimarite).
+# --light (mid-basho, every 10 minutes while Juryo/Makuuchi are on): today's
+# torikumi + current banzuke only (~16 requests), reusing the
+# hoshitori on disk for earlier days; rikishi pages are untouched.
+# If an earlier day is missing from the hoshitori on disk (the last
+# update of the previous day never landed), the light run falls back
+# to the hoshitori-only rebuild instead of marking those bouts as
+# absences. And day 15 only becomes "finished" once the yusho and
+# special prizes are in the basho meta, so the top page never shows
+# an empty results card while the awards lag behind the last bout.
 import datetime
 import json
 import os
@@ -392,26 +401,53 @@ def rank_to_division(rank_str):
     return RANK_DIVISION.get(rank_str.strip().split(" ")[0])
 
 
-def build_hoshitori(banzuke, name_jp, raw_records):
+def build_hoshitori(banzuke, name_jp, raw_records, seed=None,
+                    live_day=None, prefetched=None, seed_race=None):
     """Build hoshitori for all divisions from the torikumi feeds.
 
     Returns (hoshitori, race, torikumi_counts). Cells are pooled across
     ALL division feeds: a cross-division bout is filed under one feed
     only (usually the higher division's). Cross-checked per division
     against the banzuke record[] arrays (bout sequence + absence count).
+
+    Light (mid-basho) mode: with seed = the hoshitori.json already on
+    disk and live_day = today's day number, cells for earlier days are
+    taken from the seed and only today's torikumi is fetched (plus the
+    day-16 playoff feed on day 15). prefetched may carry today's raw
+    matches as {(division, day): [match, ...]} so the caller can reuse
+    the same response for torikumi.json. On the live day, a wrestler
+    with no decided bout yet is "not yet" ("n"), never an absence,
+    unless his banzuke record already says "absent" for today.
     """
     pool = {}  # rikishiID -> {day: cell}
     playoffs = {div: [] for div in DIVISIONS}
     race = {}
+    today_participants = set()  # scheduled today (live mode)
+    today_wins = {}  # division feed -> {rikishiID: wins today} (live)
     torikumi_counts = {}
     last_day = 0  # last day (1..15) with at least one decided bout
+
+    if seed and live_day:
+        for div in DIVISIONS:
+            for row in (seed.get("divisions", {}).get(div) or {}).get("rows", []):
+                for day, cell in enumerate(row.get("cells") or [], 1):
+                    if day < live_day and cell.get("r") in ("w", "l"):
+                        pool.setdefault(row["id"], {})[day] = cell
+                        last_day = max(last_day, day)
+
+    fetch_days = range(1, 17)
+    if live_day:
+        fetch_days = [live_day] + ([16] if live_day == 15 else [])
 
     for div in DIVISIONS:
         per_rikishi = {}
         total_matches = 0
-        for day in range(1, 17):
-            t = get(f"/basho/{BASHO}/torikumi/{div}/{day}")
-            matches = t.get("torikumi") or []
+        for day in fetch_days:
+            if prefetched is not None and (div, day) in prefetched:
+                matches = prefetched[(div, day)]
+            else:
+                t = get(f"/basho/{BASHO}/torikumi/{div}/{day}")
+                matches = t.get("torikumi") or []
             if day <= 15:
                 total_matches += len(matches)
                 if any(m.get("winnerId") is not None for m in matches):
@@ -419,6 +455,9 @@ def build_hoshitori(banzuke, name_jp, raw_records):
             for m in matches:
                 wid = m.get("winnerId")
                 eid, wid2 = m.get("eastId"), m.get("westId")
+                if live_day and day == live_day:
+                    today_participants.update(
+                        x for x in (eid, wid2) if x is not None)
                 if eid is None or wid2 is None or wid is None:
                     continue
                 loser = wid2 if wid == eid else eid
@@ -455,6 +494,9 @@ def build_hoshitori(banzuke, name_jp, raw_records):
                     }
         if div in DAILY_DIVISIONS:
             race[div] = {str(k): v for k, v in per_rikishi.items()}
+            if live_day:
+                today_wins[div] = {k: v[live_day - 1]
+                                   for k, v in per_rikishi.items()}
         torikumi_counts[div] = total_matches
         print(f"torikumi {div}: {total_matches} matches, {len(playoffs[div])} playoff(s)")
 
@@ -494,6 +536,22 @@ def build_hoshitori(banzuke, name_jp, raw_records):
                         w += 1
                     else:
                         l += 1
+                elif live_day and day == live_day:
+                    # Today, no decided bout yet: not an absence,
+                    # except a daily-division wrestler who is not
+                    # scheduled at all today and whose record says
+                    # "absent" (kyujo). Lower divisions have non-bout
+                    # days marked "absent" in the record too, but
+                    # those are empty cells, as in the full build.
+                    today_rec = rec[day - 1] if len(rec) >= day else {}
+                    if full_absent or (
+                            div in DAILY_DIVISIONS
+                            and rid not in today_participants
+                            and today_rec.get("result") == "absent"):
+                        cells.append({"r": "a"})
+                        a += 1
+                    else:
+                        cells.append({"r": "n"})
                 elif div in DAILY_DIVISIONS or full_absent:
                     cells.append({"r": "a"})
                     a += 1
@@ -517,6 +575,8 @@ def build_hoshitori(banzuke, name_jp, raw_records):
                 continue
             seq = [r for r in rec if r.get("result") not in ("absent", "")]
             bout_cells = [c for c in row["cells"] if c["r"] in ("w", "l")]
+            if live_day:
+                seq = seq[:len(bout_cells)]
             if len(seq) != len(bout_cells):
                 mism += 1
                 print(f"  XCHECK {div} id={row['id']}: {len(bout_cells)} bout cells vs {len(seq)} record bouts")
@@ -531,10 +591,38 @@ def build_hoshitori(banzuke, name_jp, raw_records):
                     if mism <= 5:
                         print(f"  XCHECK mismatch {div} id={row['id']}: record={r} vs cell={got}")
             n_absent_rec = sum(1 for r in rec if r.get("result") in ("absent", ""))
-            if n_absent_rec != 15 - len(bout_cells):
+            # Mid-basho the record's future days are "" and would all
+            # count as absences here; only check this once complete.
+            if not live_day and n_absent_rec != 15 - len(bout_cells):
                 mism += 1
                 print(f"  XCHECK {div} id={row['id']}: record absent {n_absent_rec} != {15 - len(bout_cells)}")
         print(f"  XCHECK {div}: {checked} bout cells checked, {mism} mismatches")
+
+    if live_day:
+        # The per-feed race above only saw today's bouts. Extend the
+        # series already on disk (seed_race, through yesterday) with
+        # today's wins per feed, which reproduces the full build's
+        # series exactly, cross-division bouts included. Re-running
+        # the light update the same day is idempotent: today's value
+        # is always yesterday's value plus today's total wins.
+        race = {}
+        for div in DAILY_DIVISIONS:
+            seed_series = (seed_race or {}).get(div) or {}
+            wins_today = today_wins.get(div) or {}
+            series = {}
+            for rid in set(seed_series) | {str(k) for k in wins_today}:
+                base = list(seed_series.get(rid) or [])
+                base = base[:live_day - 1]
+                while len(base) < live_day - 1:
+                    base.append(base[-1] if base else 0)
+                if last_day >= live_day:
+                    base.append((base[-1] if base else 0)
+                                + wins_today.get(int(rid), 0))
+                else:
+                    base = base[:last_day]
+                if base and base[-1] > 0:
+                    series[rid] = base
+            race[div] = series
     return hoshitori, race, torikumi_counts, last_day
 
 
@@ -545,6 +633,37 @@ def basho_status(last_day):
     if last_day <= 0:
         return "upcoming", 0
     return "live", last_day
+
+
+YUSHO_TYPES = {"Makuuchi", "Juryo", "Makushita", "Sandanme",
+               "Jonidan", "Jonokuchi"}
+
+
+def awards_ready(basho):
+    """True when the basho meta carries the full awards: a yusho for
+    every division plus the special prizes. The API can lag here --
+    the last day-15 bout (and any playoff) may be decided while the
+    yusho / specialPrizes lists are still empty."""
+    types = {y.get("type") for y in basho.get("yusho") or []
+             if isinstance(y, dict)}
+    return YUSHO_TYPES <= types and bool(basho.get("specialPrizes"))
+
+
+def reconcile_finished(basho, status, days_done):
+    """Hold "finished" back until the awards are in.
+
+    Without this, the first update after the final bout flips the
+    site to finished and the top page renders the results card from
+    a basho meta whose yusho / specialPrizes are still empty. Staying
+    "live" at 15 days keeps the race chart and the day-15 bout list
+    (winners included) on the top page, with no empty card; the next
+    update that sees the awards -- light or full -- flips it over.
+    """
+    if status == "finished" and not awards_ready(basho):
+        print("basho state: day 15 decided but yusho/special prizes "
+              "not in the API yet; staying live until they arrive")
+        return "live", 15
+    return status, days_done
 
 
 def apply_hoshitori_totals(banzuke, hoshitori):
@@ -722,7 +841,7 @@ def build_results(basho, banzuke, raw_records, name_jp):
     the basho state (finished / live / upcoming) reconciled and saved."""
     hoshitori, race, torikumi_counts, last_day = build_hoshitori(banzuke, name_jp, raw_records)
     apply_hoshitori_totals(banzuke, hoshitori)
-    status, days_done = basho_status(last_day)
+    status, days_done = reconcile_finished(basho, *basho_status(last_day))
     basho["status"] = status
     basho["daysCompleted"] = days_done
     print(f"basho state: {status}, {days_done} day(s) completed")
@@ -957,6 +1076,198 @@ def hoshitori_only():
     print("hoshitori-only done")
 
 
+def _load_json(name):
+    p = os.path.join(OUT, name)
+    if not os.path.exists(p):
+        return None
+    with open(p, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def seed_missing_days(seed, raw_records, day):
+    """Days before `day` whose decided bouts are not in the seed
+    hoshitori on disk, as a sorted list (empty when complete).
+
+    The banzuke record[] array is day-indexed (record[day - 1] is
+    that day's result; verified against the real API for 202611
+    days 7/8/14, all 593 wrestlers), so each earlier day can be
+    checked bout by bout against the seed cells. This catches the
+    case where the previous day's last update never landed: without
+    the check, those bouts would be reused as "no bout" and shown
+    as absences (daily divisions) until the next full run.
+    """
+    if day <= 1:
+        return []
+    res_map = {"win": ("w", False), "loss": ("l", False),
+               "fusen win": ("w", True), "fusen loss": ("l", True)}
+    seed_cells = {}
+    for div in DIVISIONS:
+        rows = (seed.get("divisions", {}).get(div) or {}).get("rows", [])
+        for row in rows:
+            seed_cells[row["id"]] = row.get("cells") or []
+    missing = set()
+    for rid, rec in raw_records.items():
+        cells = seed_cells.get(rid) or []
+        for d in range(1, day):
+            r = rec[d - 1] if len(rec) >= d else {}
+            exp = res_map.get(r.get("result"))
+            if exp is None:
+                continue
+            cell = cells[d - 1] if len(cells) >= d else {}
+            if (cell.get("r") != exp[0]
+                    or cell.get("opp") != r.get("opponentID")
+                    or bool(cell.get("fusen")) != exp[1]):
+                missing.add(d)
+    return sorted(missing)
+
+
+def light_update():
+    """Mid-basho light update: today's bouts only.
+
+    Refreshes basho state / banzuke totals / race / hoshitori /
+    torikumi for ALL 6 divisions from today's torikumi feeds plus the
+    current banzuke, reusing the hoshitori already on disk for earlier
+    days. Rikishi pages (data/rikishi_all.json) are not touched; the
+    full run rebuilds those. API requests: basho auto-detect probes
+    (3) + basho meta (1) + banzuke (6) + today's torikumi (6), plus
+    the day-16 playoff feed (6) on day 15 -- about 16 per run, against
+    ~1,900 for a full run.
+
+    Outside the basho dates this is a no-op (nothing is written), so
+    the clock may fire it on non-basho days harmlessly.
+    SUMO_LIGHT_DAY pins the day number (testing / manual repair).
+    """
+    resolve_targets()
+    basho = get(f"/basho/{BASHO}")
+    if basho.get("date") != BASHO:
+        basho["date"] = BASHO
+
+    pinned_day = os.environ.get("SUMO_LIGHT_DAY")
+    if pinned_day:
+        day = int(pinned_day)
+    else:
+        try:
+            start = datetime.date.fromisoformat((basho.get("startDate") or "")[:10])
+            end = datetime.date.fromisoformat((basho.get("endDate") or "")[:10])
+        except ValueError:
+            print(f"light: no basho dates for {BASHO}; skipping")
+            return
+        today_jst = (datetime.datetime.now(datetime.timezone.utc)
+                     + datetime.timedelta(hours=9)).date()
+        if not (start <= today_jst <= end):
+            print(f"light: {today_jst} is outside {BASHO} "
+                  f"({start}..{end}); skipping")
+            return
+        day = (today_jst - start).days + 1
+    if not 1 <= day <= 15:
+        print(f"light: day {day} out of range; skipping")
+        return
+
+    existing_basho = _load_json("basho.json") or {}
+    seed = _load_json("hoshitori.json")
+    if (existing_basho.get("date") != BASHO or not seed
+            or seed.get("bashoId") != BASHO):
+        # Data on disk is not this basho yet (e.g. the morning full
+        # run failed): fall back to the heavier rebuild once; the
+        # next light run will find matching data and stay light.
+        print("light: on-disk data is not this basho; "
+              "falling back to hoshitori-only rebuild")
+        hoshitori_only()
+        return
+
+    banzuke, raw_records = fetch_banzuke_slim(BASHO, keep_records_for=BASHO)
+
+    # The seed is only reusable when every earlier day is in it. If
+    # the previous day's last update never landed, its decided bouts
+    # are missing here and would surface as absences; rebuild the
+    # torikumi-derived data once instead (still far lighter than a
+    # full run: no rikishi pages). The race seed gets the same
+    # treatment -- it is extended from yesterday's series, so a
+    # missing or foreign race.json cannot be patched up lightly.
+    existing_race = _load_json("race.json") or {}
+    missing = seed_missing_days(seed, raw_records, day)
+    if missing or (day > 1 and existing_race.get("bashoId") != BASHO):
+        print(f"light: seed data incomplete (missing days {missing}, "
+              f"race basho {existing_race.get('bashoId')}); "
+              "falling back to hoshitori-only rebuild")
+        hoshitori_only()
+        return
+
+    # Previous-rank movement and prevResults do not change mid-basho;
+    # carry them over from the data already on disk instead of
+    # re-fetching the previous basho.
+    prev_info = {}
+    for div, sides in (_load_json("banzuke.json") or {}).items():
+        for side in ("east", "west"):
+            for e in sides.get(side) or []:
+                if e.get("prevRank"):
+                    prev_info[e["id"]] = {k: e[k] for k in
+                                          ("prevRank", "prevRankValue",
+                                           "prevDivision") if k in e}
+    name_jp = {}
+    for div, sides in banzuke.items():
+        for side in ("east", "west"):
+            for e in sides[side]:
+                name_jp[e["id"]] = e["shikona"]
+                if e["id"] in prev_info:
+                    e.update(prev_info[e["id"]])
+    if existing_basho.get("prevResults"):
+        basho["prevResults"] = existing_basho["prevResults"]
+
+    # Today's torikumi, fetched once and used for both the hoshitori
+    # pool and torikumi.json (the top page's bout list, winners
+    # included as they are decided).
+    prefetched = {}
+    divisions = {}
+    for div in DIVISIONS:
+        t = get(f"/basho/{BASHO}/torikumi/{div}/{day}")
+        matches = t.get("torikumi") or []
+        prefetched[(div, day)] = matches
+        divisions[div] = [{
+            "eastId": m.get("eastId"),
+            "westId": m.get("westId"),
+            "winnerId": m.get("winnerId") or None,
+            "kimarite": m.get("kimarite") or None,
+        } for m in sorted(matches, key=lambda x: x.get("matchNo") or 0)]
+    if day == 15:
+        for div in DIVISIONS:
+            t = get(f"/basho/{BASHO}/torikumi/{div}/16")
+            prefetched[(div, 16)] = t.get("torikumi") or []
+
+    hoshitori, race, _counts, last_day = build_hoshitori(
+        banzuke, name_jp, raw_records, seed=seed, live_day=day,
+        prefetched=prefetched,
+        seed_race=existing_race.get("divisions"))
+    apply_hoshitori_totals(banzuke, hoshitori)
+
+    decided_today = sum(1 for div in DIVISIONS
+                        for m in prefetched[(div, day)]
+                        if m.get("winnerId") is not None)
+    total_today = sum(len(prefetched[(div, day)]) for div in DIVISIONS)
+    if day == 15 and total_today and decided_today == total_today:
+        # All bouts decided is not enough on its own: stay live
+        # until the yusho / special prizes reach the basho meta, so
+        # the top page never shows an empty results card (this also
+        # covers a playoff still to come after the regular bouts).
+        basho["status"], basho["daysCompleted"] = reconcile_finished(
+            basho, "finished", 15)
+    else:
+        basho["status"] = "live"
+        basho["daysCompleted"] = last_day
+    print(f"light: day {day}, {decided_today}/{total_today} bouts decided, "
+          f"state {basho['status']}, daysCompleted {basho['daysCompleted']}")
+
+    save("basho.json", basho)
+    save("banzuke.json", banzuke)
+    save("race.json", {"bashoId": BASHO, "divisions": race,
+                       "matchCounts": existing_race.get("matchCounts") or {}})
+    save("hoshitori.json", hoshitori)
+    save("torikumi.json", {"bashoId": BASHO, "day": day,
+                           "divisions": divisions})
+    build_dataset_js()
+    print("light done")
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--detect-basho":
         # Print "<latest> <previous>" basho ids (banzuke published) and
@@ -972,5 +1283,7 @@ if __name__ == "__main__":
         build_sitemap()
     elif len(sys.argv) > 1 and sys.argv[1] == "--hoshitori-only":
         hoshitori_only()
+    elif len(sys.argv) > 1 and sys.argv[1] == "--light":
+        light_update()
     else:
         main()
