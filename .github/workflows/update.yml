@@ -25,6 +25,31 @@ jobs:
         with:
           python-version: "3.12"
 
+      # Publish basho/banzuke/race/hoshitori (including prevResults)
+      # first: the full fetch below re-reads every rikishi and takes
+      # much longer, and the upcoming top page must not sit with only
+      # the new banzuke while it runs.
+      - name: Fetch basho data first
+        env:
+          SUMO_AUTO_BASHO: "1"
+          SUMO_OUT_DIR: ${{ github.workspace }}/data
+        run: python3 tools/fetch_data.py --hoshitori-only
+
+      - name: Keep the preview-only dataset.js out of production
+        run: rm -f data/dataset.js
+
+      - name: Commit and push basho data if anything changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No basho data changes; nothing to commit."
+          else
+            git commit -m "Update sumo basho data"
+            git push
+          fi
+
       - name: Fetch the latest data from Sumo-API
         env:
           SUMO_AUTO_BASHO: "1"
