@@ -651,6 +651,61 @@ def fetch_banzuke_slim(basho_id, keep_records_for=None):
     return out, raw_records
 
 
+
+def kanji_num(n):
+    d = ["", "一", "二", "三", "四", "五", "六", "七", "八", "九"]
+    if n < 10:
+        return d[n]
+    t, r = divmod(n, 10)
+    return (d[t] if t > 1 else "") + "十" + (d[r] if r else "")
+
+
+def basho_names(bid):
+    """Tournament name in the site's 4 languages, stored in the data
+    (prevResults.name) so the top page can label the previous basho
+    (e.g. 2026年十一月場所) without guessing on the client side.
+    Japanese uses the Western year: the API gives no era name, so an
+    era label would need a manual fix at every era change."""
+    y, mo = int(bid[:4]), int(bid[4:6])
+    en = ["January", "February", "March", "April", "May", "June", "July",
+          "August", "September", "October", "November", "December"][mo - 1]
+    es = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio",
+          "agosto", "septiembre", "octubre", "noviembre", "diciembre"][mo - 1]
+    return {
+        "ja": f"{y}年{kanji_num(mo)}月場所",
+        "en": f"{en} {y}",
+        "mn": f"{y} оны {mo}-р сар",
+        "es": f"{es} de {y}",
+    }
+
+def attach_prev_results(basho, prev_banzuke):
+    """Keep the previous basho's yusho / special prizes / top Makuuchi
+    records in basho.json as prevResults, so the top page can show
+    last tournament's results before the next one starts (the current
+    basho meta has no yusho yet while upcoming)."""
+    try:
+        prev_meta = get(f"/basho/{PREV_BASHO}")
+    except Exception as exc:  # never block the update for this
+        print(f"  WARN prevResults: {exc}", file=sys.stderr)
+        return
+    rows = []
+    for side in ("east", "west"):
+        rows.extend((prev_banzuke.get("makuuchi") or {}).get(side) or [])
+    rows.sort(key=lambda e: (-e["wins"], e["rankValue"]))
+    basho["prevResults"] = {
+        "bashoId": PREV_BASHO,
+        "name": basho_names(PREV_BASHO),
+        "date": prev_meta.get("date") or PREV_BASHO,
+        "startDate": prev_meta.get("startDate"),
+        "endDate": prev_meta.get("endDate"),
+        "yusho": prev_meta.get("yusho") or [],
+        "specialPrizes": prev_meta.get("specialPrizes") or [],
+        "top": [{k: e[k] for k in
+                 ("id", "shikona", "shikonaEn", "rank", "wins", "losses", "absences")}
+                for e in rows[:8]],
+    }
+    print(f"prevResults: {PREV_BASHO} top {len(basho['prevResults']['top'])}")
+
 def build_results(basho, banzuke, raw_records, name_jp):
     """Torikumi-derived data: hoshitori + race, with banzuke totals and
     the basho state (finished / live / upcoming) reconciled and saved."""
@@ -716,6 +771,7 @@ def main():
     print(f"wrestlers on banzuke: {len(all_ids)}")
 
     # ---- torikumi: race (makuuchi/juryo) + hoshitori (all divisions) ----
+    attach_prev_results(basho, prev_banzuke)
     build_results(basho, banzuke, raw_records, name_jp)
 
     # ---- rikishi pages: EVERY wrestler on the banzuke ----
@@ -879,6 +935,7 @@ def hoshitori_only():
         for _side in ("east", "west"):
             for _e in _sides[_side]:
                 name_jp[_e["id"]] = _e["shikona"]
+    attach_prev_results(basho, prev_banzuke)
     build_results(basho, banzuke, raw_records, name_jp)
     build_torikumi()
     build_dataset_js()
