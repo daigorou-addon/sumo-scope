@@ -685,9 +685,10 @@ def attach_prev_results(basho, prev_banzuke):
     basho meta has no yusho yet while upcoming)."""
     try:
         prev_meta = get(f"/basho/{PREV_BASHO}")
-    except Exception as exc:  # never block the update for this
-        print(f"  WARN prevResults: {exc}", file=sys.stderr)
-        return
+    except Exception:
+        # Do not silently publish an upcoming top page without the
+        # previous results; get() has already retried extensively.
+        raise
     rows = []
     for side in ("east", "west"):
         rows.extend((prev_banzuke.get("makuuchi") or {}).get(side) or [])
