@@ -422,18 +422,20 @@ def build_hoshitori(banzuke, name_jp, raw_records):
                 if eid is None or wid2 is None or wid is None:
                     continue
                 loser = wid2 if wid == eid else eid
-                if day <= 15 and div in DAILY_DIVISIONS:
-                    per_rikishi.setdefault(wid, [0] * 15)
-                    for d in range(day - 1, 15):
-                        per_rikishi[wid][d] += 1
-                # A second, different bout on the same day is a playoff
-                # (yusho kettei-sen), as is anything filed on "day 16".
+                # A second bout on the same day is a playoff (yusho
+                # kettei-sen), as is anything filed on "day 16" -- even
+                # against the same opponent as the regular bout, whose
+                # cell it must not overwrite. Playoff wins never count
+                # in the race series or the 15-day record.
                 dup = False
                 if day <= 15:
                     for rid, oid in ((eid, wid2), (wid2, eid)):
-                        prev = pool.get(rid, {}).get(day)
-                        if prev is not None and prev.get("opp") != oid:
+                        if pool.get(rid, {}).get(day) is not None:
                             dup = True
+                if day <= 15 and not dup and div in DAILY_DIVISIONS:
+                    per_rikishi.setdefault(wid, [0] * 15)
+                    for d in range(day - 1, 15):
+                        per_rikishi[wid][d] += 1
                 if day >= 16 or dup:
                     playoffs[div].append({
                         "winnerId": wid, "winner": name_jp.get(wid, m.get("winnerEn") or ""),
@@ -475,7 +477,7 @@ def build_hoshitori(banzuke, name_jp, raw_records):
         for e, _s in entries:
             rid = e["id"]
             rec = raw_records.get(rid) or []
-            rec_absent = sum(1 for r in rec if r.get("result") == "absent")
+            rec_absent = sum(1 for r in rec if r.get("result") in ("absent", ""))
             my = pool.get(rid, {})
             full_absent = (not my) and len(rec) == 15 and rec_absent == 15
             cells = []
@@ -513,7 +515,7 @@ def build_hoshitori(banzuke, name_jp, raw_records):
             if len(rec) != 15:
                 print(f"  XCHECK {div} id={row['id']}: record length {len(rec)} != 15")
                 continue
-            seq = [r for r in rec if r.get("result") != "absent"]
+            seq = [r for r in rec if r.get("result") not in ("absent", "")]
             bout_cells = [c for c in row["cells"] if c["r"] in ("w", "l")]
             if len(seq) != len(bout_cells):
                 mism += 1
@@ -528,7 +530,7 @@ def build_hoshitori(banzuke, name_jp, raw_records):
                     mism += 1
                     if mism <= 5:
                         print(f"  XCHECK mismatch {div} id={row['id']}: record={r} vs cell={got}")
-            n_absent_rec = sum(1 for r in rec if r.get("result") == "absent")
+            n_absent_rec = sum(1 for r in rec if r.get("result") in ("absent", ""))
             if n_absent_rec != 15 - len(bout_cells):
                 mism += 1
                 print(f"  XCHECK {div} id={row['id']}: record absent {n_absent_rec} != {15 - len(bout_cells)}")
@@ -633,9 +635,17 @@ def fetch_banzuke_slim(basho_id, keep_records_for=None):
                 if keep_records_for and basho_id == keep_records_for:
                     raw_records[e["rikishiID"]] = e.get("record") or []
                 rec = e.get("record") or []
-                wins = sum(1 for r in rec if r.get("result") == "win")
-                losses = sum(1 for r in rec if r.get("result") == "loss")
-                absences = sum(1 for r in rec if r.get("result") not in ("win", "loss"))
+                # Fusen (win/loss by default) counts as a win/loss,
+                # never as an absence -- same rule as the hoshitori
+                # aggregation. (Kinbozan 202611: 10 wins + 1 fusen win
+                # + 4 losses is 11-4, not 10-4-1 absent.)
+                wins = sum(1 for r in rec if r.get("result") in ("win", "fusen win"))
+                losses = sum(1 for r in rec if r.get("result") in ("loss", "fusen loss"))
+                # "absent" and "" (older API data / fully-absent
+                # wrestlers) are absences; anything unknown is not
+                # silently counted either way.
+                absences = sum(1 for r in rec
+                               if r.get("result") in ("absent", ""))
                 rows.append({
                     "id": e["rikishiID"],
                     "shikona": shikona_short(e.get("shikonaJp")),
@@ -796,6 +806,9 @@ def main():
             bid = m.get("bashoId")
             if not bid or m.get("division") == "Mae-zumo":
                 # Mae-zumo is pre-banzuke exhibition: no rank exists, exclude from history
+                continue
+            if m.get("winnerId") is None:
+                # Undecided / not yet fought: never count as a loss.
                 continue
             is_east = m.get("eastId") == rid
             my_rank = m.get("eastRank") if is_east else m.get("westRank")
