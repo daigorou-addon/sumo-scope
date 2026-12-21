@@ -1,0 +1,51 @@
+name: Update SumoScope data (light)
+
+# Mid-basho light update: today's bouts / hoshitori / race only.
+# Fired every 10 minutes by the Cloudflare clock worker while
+# Juryo/Makuuchi are on (14:10-18:10 JST); outside the basho dates the
+# fetcher exits without writing anything. The full update
+# (update.yml) still runs at 11:07 and 18:37 JST.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# Same group as update.yml: light and full runs never overlap;
+# a queued run simply waits its turn.
+concurrency:
+  group: sumo-data-update
+  cancel-in-progress: false
+
+jobs:
+  light:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Fetch today's bouts from Sumo-API
+        env:
+          SUMO_AUTO_BASHO: "1"
+          SUMO_OUT_DIR: ${{ github.workspace }}/data
+        run: python3 tools/fetch_data.py --light
+
+      - name: Keep the preview-only dataset.js out of production
+        run: rm -f data/dataset.js
+
+      - name: Commit and push if anything changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No data changes; nothing to commit."
+          else
+            git commit -m "Update sumo data (light)"
+            git push
+          fi
