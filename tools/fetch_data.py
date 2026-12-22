@@ -14,8 +14,9 @@
 #   Every division is cross-checked against the banzuke record[] arrays.
 # - rikishi pages for EVERY wrestler on the banzuke (all divisions):
 #   profile + career stats + matches (rank history / per-basho / kimarite).
-# --light (mid-basho, every 10 minutes while Juryo/Makuuchi are on): today's
-# torikumi + current banzuke only (~16 requests), reusing the
+# --light (mid-basho, every 10 minutes from the morning bouts, 09:10
+# JST, through 18:10): today's torikumi + tomorrow's torikumi (once
+# filed) + current banzuke only (~22 requests), reusing the
 # hoshitori on disk for earlier days; rikishi pages are untouched.
 # If an earlier day is missing from the hoshitori on disk (the last
 # update of the previous day never landed), the light run falls back
@@ -286,44 +287,70 @@ def fetch_torikumi_day(day):
     return divisions
 
 
-def build_torikumi():
-    """Write data/torikumi.json for the day the site should show
-    (top page's "today's bouts" while live; the banzuke page's
-    opponent pre-fill for the same day in every division).
+def torikumi_payload(day, divisions, next_day=None, next_divisions=None,
+                     prev_day=None, prev_divisions=None):
+    """torikumi.json shape: the primary day (today while live, or the
+    last completed day after the full evening run), the next day's
+    bouts when the API already has them filed (so the top page can
+    show tomorrow's matchups and the banzuke page can pre-fill
+    tomorrow's opponent), and the previous day's bouts with results
+    (the top page's yesterday/today/tomorrow switch). nextDay and
+    prevDay are null when that day does not exist or is not filed
+    yet (day 1 has no yesterday; after day 15 there is no tomorrow)."""
+    has_next = bool(next_day and next_divisions
+                    and any(next_divisions.values()))
+    has_prev = bool(prev_day and prev_divisions
+                    and any(prev_divisions.values()))
+    return {"bashoId": BASHO, "day": day, "divisions": divisions,
+            "nextDay": next_day if has_next else None,
+            "nextDivisions": next_divisions if has_next else None,
+            "prevDay": prev_day if has_prev else None,
+            "prevDivisions": prev_divisions if has_prev else None}
 
-    The day follows the basho state saved in basho.json (the same
-    status / daysCompleted the rest of the site uses):
-    - live: the upcoming day (daysCompleted + 1, capped at 15). If the
-      API has no bouts for it yet (they are filed the day before, at a
-      time not visible from here), fall back to the last completed day
-      so the section still shows real bouts.
-    - upcoming: day 1, if the API already has it; otherwise day 1 with
-      empty divisions (the UI hides the section, no error).
-    - finished: day 15. The top page only reads torikumi.json while
-      live, and on the banzuke page every day-15 cell already has a
-      result record, so the opponent pre-fill changes nothing there;
-      generating it keeps the file (and the dataset.js copy) complete
-      and consistent for the finished basho.
+
+def build_torikumi():
+    """Write data/torikumi.json: the primary day plus the next day.
+
+    The primary day follows the basho state saved in basho.json (the
+    same status / daysCompleted the rest of the site uses):
+    - live: the last completed day (today's results after the 18:37
+      full run, yesterday's after the 11:07 run), with the following
+      day as nextDay -- tomorrow's matchups in the evening, today's
+      in the morning. Before day 1 is decided the primary day is 1.
+      If neither day has bouts on the API yet, the primary day is
+      written empty and the UI hides the section.
+    - upcoming: day 1 (empty until filed; the UI hides the section),
+      day 2 as nextDay once filed.
+    - finished: day 15, no next day. The top page only reads
+      torikumi.json while live, and on the banzuke page every day-15
+      cell already has a result record, so the opponent pre-fill
+      changes nothing there; generating it keeps the file (and the
+      dataset.js copy) complete for the finished basho.
+    Costs 12 extra requests (the next and previous days, all
+    divisions) over the old single-day file; the next day is skipped
+    after day 15 and the previous day before day 2.
     """
     with open(os.path.join(OUT, "basho.json"), encoding="utf-8") as f:
         basho = json.load(f)
     status = basho.get("status") or "finished"
     days_done = basho.get("daysCompleted") or 0
     if status == "live":
-        day = min(days_done + 1, 15)
+        day = max(1, min(days_done, 15))
     elif status == "upcoming":
         day = 1
     else:
         day = 15
     divisions = fetch_torikumi_day(day)
-    if status == "live" and day > days_done and not any(divisions.values()):
-        print(f"torikumi day {day}: no bouts on the API yet, "
-              f"falling back to day {days_done}")
-        day = days_done
-        divisions = fetch_torikumi_day(day)
-    save("torikumi.json", {"bashoId": BASHO, "day": day, "divisions": divisions})
+    next_day = day + 1 if day < 15 else None
+    next_divisions = fetch_torikumi_day(next_day) if next_day else None
+    prev_day = day - 1 if day > 1 else None
+    prev_divisions = fetch_torikumi_day(prev_day) if prev_day else None
+    payload = torikumi_payload(day, divisions, next_day, next_divisions,
+                               prev_day, prev_divisions)
+    save("torikumi.json", payload)
     counts = {d: len(v) for d, v in divisions.items()}
-    print(f"torikumi day {day}: {counts}")
+    print(f"torikumi day {day}: {counts}, nextDay {payload['nextDay']}, "
+          f"prevDay {payload['prevDay']}")
 
 
 _awards_cache = {}
@@ -1127,11 +1154,22 @@ def light_update():
     Refreshes basho state / banzuke totals / race / hoshitori /
     torikumi for ALL 6 divisions from today's torikumi feeds plus the
     current banzuke, reusing the hoshitori already on disk for earlier
-    days. Rikishi pages (data/rikishi_all.json) are not touched; the
-    full run rebuilds those. API requests: basho auto-detect probes
-    (3) + basho meta (1) + banzuke (6) + today's torikumi (6), plus
-    the day-16 playoff feed (6) on day 15 -- about 16 per run, against
-    ~1,900 for a full run.
+    days. Tomorrow's torikumi is fetched too (6 more requests), so
+    tomorrow's matchups appear on the top page and in the banzuke
+    pre-fill as soon as the API files them, without waiting for the
+    18:37 full run. Yesterday's bouts (for the top page's
+    yesterday/today/tomorrow switch) are reused from the
+    torikumi.json already on disk when present -- the evening full
+    run and the first light run of the day leave them there -- and
+    fetched (6 requests) only when missing. Rikishi pages
+    (data/rikishi_all.json) are not touched; the full run rebuilds
+    those. API requests: basho auto-detect probes (3) + basho meta
+    (1) + banzuke (6) + today's torikumi (6) + tomorrow's torikumi
+    (6; the day-16 playoff feed instead on day 15) -- about 22 per
+    run, against ~1,900 for a full run. The clock fires this every
+    10 minutes from 09:10 (just before the morning jonokuchi bouts)
+    through 18:10 JST, so today's lower-division results show up
+    from the morning and the top page's "today" is never stale.
 
     Outside the basho dates this is a no-op (nothing is written), so
     the clock may fire it on non-basho days harmlessly.
@@ -1216,7 +1254,10 @@ def light_update():
 
     # Today's torikumi, fetched once and used for both the hoshitori
     # pool and torikumi.json (the top page's bout list, winners
-    # included as they are decided).
+    # included as they are decided). Tomorrow's torikumi is fetched
+    # as well so the next day's matchups show up as soon as they are
+    # filed; it never feeds the hoshitori pool (no results yet, and
+    # a pre-filed fusen must not count before the day is wrestled).
     prefetched = {}
     divisions = {}
     for div in DIVISIONS:
@@ -1229,6 +1270,25 @@ def light_update():
             "winnerId": m.get("winnerId") or None,
             "kimarite": m.get("kimarite") or None,
         } for m in sorted(matches, key=lambda x: x.get("matchNo") or 0)]
+    next_day = day + 1 if day < 15 else None
+    next_divisions = fetch_torikumi_day(next_day) if next_day else None
+    prev_day = day - 1 if day > 1 else None
+    prev_divisions = None
+    if prev_day:
+        # Yesterday's results do not change any more; reuse whichever
+        # slot of the on-disk torikumi.json already holds that day
+        # (the evening full run stores it as the primary day, later
+        # light runs as prevDay) instead of fetching it again.
+        on_disk = _load_json("torikumi.json") or {}
+        if on_disk.get("bashoId") == BASHO:
+            for dkey, vkey in (("prevDay", "prevDivisions"),
+                               ("day", "divisions"),
+                               ("nextDay", "nextDivisions")):
+                if on_disk.get(dkey) == prev_day and on_disk.get(vkey):
+                    prev_divisions = on_disk[vkey]
+                    break
+        if prev_divisions is None:
+            prev_divisions = fetch_torikumi_day(prev_day)
     if day == 15:
         for div in DIVISIONS:
             t = get(f"/basho/{BASHO}/torikumi/{div}/16")
@@ -1262,8 +1322,9 @@ def light_update():
     save("race.json", {"bashoId": BASHO, "divisions": race,
                        "matchCounts": existing_race.get("matchCounts") or {}})
     save("hoshitori.json", hoshitori)
-    save("torikumi.json", {"bashoId": BASHO, "day": day,
-                           "divisions": divisions})
+    save("torikumi.json", torikumi_payload(day, divisions,
+                                           next_day, next_divisions,
+                                           prev_day, prev_divisions))
     build_dataset_js()
     print("light done")
 
