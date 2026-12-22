@@ -132,7 +132,6 @@ def resolve_targets():
         print(f"auto-detected basho: {BASHO} (previous: {PREV_BASHO})")
 DIVISIONS = ["makuuchi", "juryo", "makushita", "sandanme", "jonidan", "jonokuchi"]
 DAILY_DIVISIONS = ("makuuchi", "juryo")  # wrestle all 15 days
-HISTORY_FROM = "202201"  # rank-history window: last 5 years + debut basho
 INTERVAL = 0.25
 
 def get(path, retries=4):
@@ -987,16 +986,14 @@ def main():
                 b["losses"] += 1
 
         all_basho = sorted(by_basho.values(), key=lambda x: x["bashoId"])
-        debut = (prof.get("debut") or "")
-        kept = [b for b in all_basho if b["bashoId"] >= HISTORY_FROM]
-        if debut and debut < HISTORY_FROM:
-            extra = [b for b in all_basho if b["bashoId"] == debut]
-            if extra and extra[0] not in kept:
-                kept = extra + kept
-        truncated = len(kept) < len(all_basho)
+        # 全場所を保持する。以前は「2022年以降＋初土俵場所のみ」に切っていたため、
+        # 朝乃山の大関時代（2020〜2021年）のような昔の最高位が番付推移から
+        # 抜けて実態と合わなかった（2026-12-22 ユーザー指摘）。
+        kept = all_basho
+        truncated = False
 
-        # Career highest rank: from the FULL by_basho table (before the
-        # display truncation above), earliest basho wins ties. The
+        # Career highest rank: from the FULL by_basho table,
+        # earliest basho wins ties. The
         # profile's currentRank is added as a candidate so a wrestler
         # who is fully absent in the current basho still gets credit
         # for the rank he holds. (A peak held only during a fully
@@ -1034,7 +1031,8 @@ def main():
             "kimariteWin": kim_win,
             "kimariteLoss": kim_loss,
             "historyNote": {
-                "from": HISTORY_FROM, "truncated": truncated,
+                "from": all_basho[0]["bashoId"] if all_basho else "",
+                "truncated": truncated,
                 "totalBashoInMatches": len(all_basho),
                 "keptBasho": len(kept),
             },
