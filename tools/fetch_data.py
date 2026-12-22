@@ -318,8 +318,9 @@ def build_torikumi():
       in the morning. Before day 1 is decided the primary day is 1.
       If neither day has bouts on the API yet, the primary day is
       written empty and the UI hides the section.
-    - upcoming: day 1 (empty until filed; the UI hides the section),
-      day 2 as nextDay once filed.
+    - upcoming: day 1 (empty until filed; the top page shows the
+      bout section only once day 1 / day 2 are filed, two days
+      before the basho starts), day 2 as nextDay once filed.
     - finished: day 15, no next day. The top page only reads
       torikumi.json while live, and on the banzuke page every day-15
       cell already has a result record, so the opponent pre-fill
@@ -1231,6 +1232,40 @@ def seed_missing_days(seed, raw_records, day):
     return sorted(missing)
 
 
+def pre_basho_light(start, today_jst):
+    """Light update before the basho starts: day 1 / day 2 bouts only.
+
+    The day 1 and day 2 matchups are decided two days before the
+    basho starts, so from start-2 the clock's 10-minute light runs
+    (09:10-18:10 JST; the clock fires on odd-month days 8-28, which
+    covers most basho) fetch just those two days (12 requests) and
+    rewrite torikumi.json when they appear or change. Nothing else
+    is touched: basho state stays "upcoming" and the top page shows
+    the bout section (day 1 / day 2 switch) above the previous
+    results and the new banzuke. Outside start-2 .. start-1, or
+    when the data on disk is not this basho yet, this is a no-op;
+    the 11:07 / 18:37 full runs still pick the bouts up either way.
+    """
+    if not (start - datetime.timedelta(days=2) <= today_jst < start):
+        print(f"light: {today_jst} is before {BASHO} ({start}..); skipping")
+        return
+    existing = _load_json("basho.json") or {}
+    if existing.get("date") != BASHO or existing.get("status") != "upcoming":
+        print("light: on-disk data is not the upcoming basho; skipping")
+        return
+    divisions = fetch_torikumi_day(1)
+    next_divisions = fetch_torikumi_day(2)
+    payload = torikumi_payload(1, divisions, 2, next_divisions)
+    if _load_json("torikumi.json") == payload:
+        print("light: pre-basho torikumi unchanged; nothing to write")
+        return
+    save("torikumi.json", payload)
+    build_dataset_js()
+    counts = {d: len(v) for d, v in divisions.items()}
+    print(f"light: pre-basho torikumi day 1 {counts}, "
+          f"nextDay {payload['nextDay']}")
+
+
 def light_update():
     """Mid-basho light update: today's bouts only.
 
@@ -1255,7 +1290,9 @@ def light_update():
     from the morning and the top page's "today" is never stale.
 
     Outside the basho dates this is a no-op (nothing is written), so
-    the clock may fire it on non-basho days harmlessly.
+    the clock may fire it on non-basho days harmlessly -- except the
+    two days before the basho starts, when pre_basho_light() picks
+    up the day 1 / day 2 matchups as soon as they are filed.
     SUMO_LIGHT_DAY pins the day number (testing / manual repair).
     """
     resolve_targets()
@@ -1275,7 +1312,10 @@ def light_update():
             return
         today_jst = (datetime.datetime.now(datetime.timezone.utc)
                      + datetime.timedelta(hours=9)).date()
-        if not (start <= today_jst <= end):
+        if today_jst < start:
+            pre_basho_light(start, today_jst)
+            return
+        if today_jst > end:
             print(f"light: {today_jst} is outside {BASHO} "
                   f"({start}..{end}); skipping")
             return
