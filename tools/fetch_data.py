@@ -385,6 +385,88 @@ def shikona_short(jp):
     return s.strip()
 
 
+# Japanese shikona for playoff / kinboshi opponents whom the API
+# cannot name in Japanese: the opponent has retired (so he is not on
+# the current banzuke that name_jp is built from) and his profile
+# carries no shikonaJp either (true of most wrestlers who retired
+# before the API started recording kanji shikona). Without this the
+# stored opponent name fell back to roman (Asanoyama's playoff
+# opponents Daiamami / Toyohibiki, 2026-12-22). Keyed by
+# (rikishi id, roman shikona at the time) because wrestlers who
+# renamed must show the name they fought under in that basho
+# (Sato -> Takakeisho, Murata -> Asashiyu, ...). Verified against
+# NSK profiles / rikishi directories / rename histories.
+# assets/common.js OPP_JP carries the same table for data already
+# published; keep the two in sync.
+OPP_JP = {
+    (1, "Sato"): "佐藤", (1, "Takakeisho"): "貴景勝", (18, "Azumaryu"): "東龍",
+    (27, "Daiki"): "大輝", (27, "Hokutofuji"): "北勝富士", (32, "Mitoryu"): "水戸龍",
+    (45, "Terunofuji"): "照ノ富士", (60, "Iwasaki"): "岩崎", (64, "Daiamami"): "大奄美",
+    (67, "Terutsuyoshi"): "照強", (92, "Arauma"): "荒馬", (104, "Hamamachi"): "濱町",
+    (105, "Chiyoarashi"): "千代嵐", (106, "Yago"): "矢後", (109, "Akiseyama"): "明瀬山",
+    (133, "Tochikamiyama"): "栃神山", (134, "Shiba"): "芝", (189, "Oki"): "王輝",
+    (192, "Suguro"): "勝呂", (198, "Asabenkei"): "朝弁慶", (199, "Kotokenryu"): "琴挙龍",
+    (295, "Matsuda"): "満津田", (306, "Tatsuosho"): "立王尚", (347, "Murata"): "村田",
+    (377, "Kyokutaisei"): "旭大星", (427, "Chiyotaiko"): "千代大光", (560, "Sakurai"): "桜井",
+    (571, "Kenho"): "謙豊", (650, "Hokutoo"): "北勝旺", (664, "Hokutokawa"): "北勝川",
+    (667, "Ikegawa"): "池川", (669, "Sakigake"): "魁", (672, "Kyokushuho"): "旭秀鵬",
+    (674, "Kaisei"): "魁聖", (706, "Fukamiyama"): "深海山", (3077, "Nankairiki"): "南海力",
+    (3081, "Hakuho Sho"): "白鵬", (3084, "Nogami"): "野上", (3113, "Kihonoumi"): "希帆ノ海",
+    (3140, "Toyohibiki"): "豊響", (3143, "Yutakanami"): "豊浪", (3144, "Hisanotora"): "久之虎",
+    (3155, "Tsuyukusa"): "露草", (3158, "Kotoyuki"): "琴勇輝", (3175, "Masunoyama"): "舛ノ山",
+    (3177, "Toshonishiki"): "東照錦", (3181, "Kakuryu Rikisaburo"): "鶴竜", (3188, "Kyokuyuko"): "旭勇幸",
+    (3192, "Kurahashi"): "倉橋", (3252, "Homarefuji"): "誉富士", (3255, "Takanoiwa"): "貴ノ岩",
+    (3257, "Kotourasaki"): "琴浦崎", (3259, "Daishoko"): "大翔虎", (3281, "Tochihiryu"): "栃飛龍",
+    (3285, "Kisenosato Yutaka"): "稀勢の里", (3297, "Shingaku"): "神嶽", (3305, "Aokishin"): "碧己真",
+    (3363, "Harumafuji Kohei"): "日馬富士", (3365, "Sotairyu"): "双大竜", (3390, "Kotoninsei"): "琴仁成",
+    (3724, "Oga"): "皇牙", (3849, "Shiga"): "志賀", (3882, "Kotoyutaka"): "琴禮",
+    (3888, "Fujimoto"): "藤本", (3892, "Akiyama"): "秋山", (3904, "Hokutowaka"): "北勝若",
+    (3965, "Hagurokuni"): "羽黒國", (4233, "Naoe"): "直江", (4537, "Daishoyu"): "大翔勇",
+    (5116, "Hasegawa"): "長谷川", (5224, "Narayama"): "平城山"
+}
+_opp_profile_jp = {}
+
+
+def opp_jp(opp_id, opp_en, name_jp=None, fetch_profile=False):
+    """Japanese shikona for an opponent, never roman when avoidable.
+
+    Order: the historical table above (name at the time), then the
+    current banzuke name, then -- full runs only, never the light
+    run -- the opponent's own profile, which covers wrestlers who
+    retire from now on (their shikonaJp stays on the profile).
+    """
+    if opp_id is None:
+        return opp_en or ""
+    hit = OPP_JP.get((opp_id, opp_en or ""))
+    if hit:
+        return hit
+    if name_jp and name_jp.get(opp_id):
+        return name_jp[opp_id]
+    if fetch_profile:
+        if opp_id not in _opp_profile_jp:
+            try:
+                prof = get(f"/rikishi/{opp_id}")
+            except Exception as e:
+                print(f"  WARN opp profile id={opp_id}: {e}", file=sys.stderr)
+                prof = {}
+            _opp_profile_jp[opp_id] = shikona_short(prof.get("shikonaJp"))
+        if _opp_profile_jp[opp_id]:
+            return _opp_profile_jp[opp_id]
+    return opp_en or ""
+
+
+def _awards_fixed(aw, name_jp):
+    """Copy of a cached awards block with kinboshi opponents in
+    Japanese (see opp_jp). Other keys pass through untouched."""
+    kin = aw.get("kinboshi") or []
+    if not kin:
+        return aw
+    return {**aw, "kinboshi": [
+        {**k, "opp": opp_jp(k.get("oppId"), k.get("opp"), name_jp,
+                            fetch_profile=True)}
+        for k in kin]}
+
+
 # rank string -> rankValue, formula fallback matching the banzuke rankValue system
 RANK_BASE = {
     "Yokozuna": 100, "Ozeki": 200, "Sekiwake": 300, "Komusubi": 400,
@@ -503,9 +585,9 @@ def build_hoshitori(banzuke, name_jp, raw_records, seed=None,
                         per_rikishi[wid][d] += 1
                 if day >= 16 or dup:
                     playoffs[div].append({
-                        "winnerId": wid, "winner": name_jp.get(wid, m.get("winnerEn") or ""),
+                        "winnerId": wid, "winner": opp_jp(wid, m.get("winnerEn"), name_jp),
                         "loserId": loser,
-                        "loser": name_jp.get(loser, (m.get("westShikona") if loser == wid2 else m.get("eastShikona")) or ""),
+                        "loser": opp_jp(loser, m.get("westShikona") if loser == wid2 else m.get("eastShikona"), name_jp),
                         "kimarite": m.get("kimarite") or "",
                     })
                     continue
@@ -514,7 +596,7 @@ def build_hoshitori(banzuke, name_jp, raw_records, seed=None,
                     pool.setdefault(rid, {})[day] = {
                         "r": "w" if rid == wid else "l",
                         "opp": oid,
-                        "oppName": name_jp.get(oid, (m.get("westShikona") if oid == wid2 else m.get("eastShikona")) or ""),
+                        "oppName": opp_jp(oid, m.get("westShikona") if oid == wid2 else m.get("eastShikona"), name_jp),
                         "kim": kim,
                         "fusen": kim == "fusen",
                     }
@@ -975,7 +1057,7 @@ def main():
                 opp_en = m.get("westShikona") if is_east else m.get("eastShikona")
                 b.setdefault("playoff", []).append({
                     "oppId": opp_id,
-                    "opp": name_jp.get(opp_id) or opp_en or "",
+                    "opp": opp_jp(opp_id, opp_en, name_jp, fetch_profile=True),
                     "result": "win" if won else "loss",
                     "kimarite": kim,
                 })
@@ -1040,13 +1122,16 @@ def main():
             # awards (yusho / sansho / kinboshi) are built by
             # fetch_awards.py into awards.json at the project root;
             # re-merge here so a full re-fetch does not drop them.
+            # Kinboshi opponents are retired yokozuna whose cached
+            # name may be roman; run it through opp_jp on the way in
+            # so an old awards.json cannot reintroduce roman names.
             # Kept LAST in the doc: fetch_awards.py appends the key at
             # the end and fetch_resume.py builds docs without it, so
             # this order keeps rikishi_all.json byte-stable no matter
             # which of the three tools wrote it last (a different order
             # would surface as a phantom one-line diff on every
             # unattended run after an awards refresh).
-            **({"awards": _awards_cache[str(rid)]} if str(rid) in _awards_cache else {}),
+            **({"awards": _awards_fixed(_awards_cache[str(rid)], name_jp)} if str(rid) in _awards_cache else {}),
         }
         rikishi_docs[str(rid)] = doc
         index.append({

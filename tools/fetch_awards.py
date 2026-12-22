@@ -64,6 +64,39 @@ def shikona_short(jp):
     return s.strip()
 
 
+# Japanese shikona for kinboshi opponents (retired yokozuna) whose
+# profile carries no shikonaJp, so the name would otherwise be
+# stored in roman (Hakuho Sho, Kakuryu Rikisaburo, ...). Same table
+# as tools/fetch_data.py OPP_JP / assets/common.js OPP_JP; keep in
+# sync. Keyed by (rikishi id, roman shikona at the time).
+OPP_JP = {
+    (1, "Sato"): "佐藤", (1, "Takakeisho"): "貴景勝", (18, "Azumaryu"): "東龍",
+    (27, "Daiki"): "大輝", (27, "Hokutofuji"): "北勝富士", (32, "Mitoryu"): "水戸龍",
+    (45, "Terunofuji"): "照ノ富士", (60, "Iwasaki"): "岩崎", (64, "Daiamami"): "大奄美",
+    (67, "Terutsuyoshi"): "照強", (92, "Arauma"): "荒馬", (104, "Hamamachi"): "濱町",
+    (105, "Chiyoarashi"): "千代嵐", (106, "Yago"): "矢後", (109, "Akiseyama"): "明瀬山",
+    (133, "Tochikamiyama"): "栃神山", (134, "Shiba"): "芝", (189, "Oki"): "王輝",
+    (192, "Suguro"): "勝呂", (198, "Asabenkei"): "朝弁慶", (199, "Kotokenryu"): "琴挙龍",
+    (295, "Matsuda"): "満津田", (306, "Tatsuosho"): "立王尚", (347, "Murata"): "村田",
+    (377, "Kyokutaisei"): "旭大星", (427, "Chiyotaiko"): "千代大光", (560, "Sakurai"): "桜井",
+    (571, "Kenho"): "謙豊", (650, "Hokutoo"): "北勝旺", (664, "Hokutokawa"): "北勝川",
+    (667, "Ikegawa"): "池川", (669, "Sakigake"): "魁", (672, "Kyokushuho"): "旭秀鵬",
+    (674, "Kaisei"): "魁聖", (706, "Fukamiyama"): "深海山", (3077, "Nankairiki"): "南海力",
+    (3081, "Hakuho Sho"): "白鵬", (3084, "Nogami"): "野上", (3113, "Kihonoumi"): "希帆ノ海",
+    (3140, "Toyohibiki"): "豊響", (3143, "Yutakanami"): "豊浪", (3144, "Hisanotora"): "久之虎",
+    (3155, "Tsuyukusa"): "露草", (3158, "Kotoyuki"): "琴勇輝", (3175, "Masunoyama"): "舛ノ山",
+    (3177, "Toshonishiki"): "東照錦", (3181, "Kakuryu Rikisaburo"): "鶴竜", (3188, "Kyokuyuko"): "旭勇幸",
+    (3192, "Kurahashi"): "倉橋", (3252, "Homarefuji"): "誉富士", (3255, "Takanoiwa"): "貴ノ岩",
+    (3257, "Kotourasaki"): "琴浦崎", (3259, "Daishoko"): "大翔虎", (3281, "Tochihiryu"): "栃飛龍",
+    (3285, "Kisenosato Yutaka"): "稀勢の里", (3297, "Shingaku"): "神嶽", (3305, "Aokishin"): "碧己真",
+    (3363, "Harumafuji Kohei"): "日馬富士", (3365, "Sotairyu"): "双大竜", (3390, "Kotoninsei"): "琴仁成",
+    (3724, "Oga"): "皇牙", (3849, "Shiga"): "志賀", (3882, "Kotoyutaka"): "琴禮",
+    (3888, "Fujimoto"): "藤本", (3892, "Akiyama"): "秋山", (3904, "Hokutowaka"): "北勝若",
+    (3965, "Hagurokuni"): "羽黒國", (4233, "Naoe"): "直江", (4537, "Daishoyu"): "大翔勇",
+    (5116, "Hasegawa"): "長谷川", (5224, "Narayama"): "平城山"
+}
+
+
 def basho_ids():
     out = []
     y, m = int(FIRST_BASHO[:4]), int(FIRST_BASHO[4:])
@@ -149,7 +182,11 @@ def main():
             raw_kin[rid] = hits
         if n % 50 == 0:
             print(f"  matches progress: {n}/{len(cand)}")
-    # Japanese names for (mostly retired) yokozuna opponents
+    # Japanese names for (mostly retired) yokozuna opponents.
+    # The historical table comes first: profiles of yokozuna who
+    # retired before the API recorded kanji shikona have no
+    # shikonaJp, and the bout record's roman name includes the
+    # given name ("Hakuho Sho"), which must not be stored as-is.
     for oid in sorted(opp_ids):
         if oid not in name_jp:
             prof = get(f"/rikishi/{oid}")
@@ -163,7 +200,8 @@ def main():
             seen.add(key)
             awards[rid]["kinboshi"].append({
                 "bashoId": h["bashoId"], "oppId": h["oppId"],
-                "opp": name_jp.get(h["oppId"]) or h["oppEn"] or "",
+                "opp": OPP_JP.get((h["oppId"], h["oppEn"]))
+                       or name_jp.get(h["oppId"]) or h["oppEn"] or "",
             })
     print(f"kinboshi: {sum(len(v['kinboshi']) for v in awards.values())} bouts, "
           f"{sum(1 for v in awards.values() if v['kinboshi'])} wrestlers")
