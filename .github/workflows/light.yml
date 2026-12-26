@@ -1,10 +1,12 @@
 name: Update SumoScope data (light)
 
 # Mid-basho light update: today's bouts / hoshitori / race only.
-# Fired every 10 minutes by the Cloudflare clock worker while
-# Juryo/Makuuchi are on (14:10-18:10 JST); outside the basho dates the
-# fetcher exits without writing anything. The full update
-# (update.yml) still runs at 11:07 and 18:37 JST.
+# Fired every 10 minutes by the Cloudflare clock worker from the
+# morning bouts (09:10-18:10 JST); outside the basho dates the
+# fetcher exits without writing anything, except the two days
+# before the basho starts, when it picks up the day 1 / day 2
+# matchups. The full update (update.yml) still runs at 11:07 and
+# 18:37 JST.
 on:
   workflow_dispatch:
 
@@ -22,10 +24,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out the repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
