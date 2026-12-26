@@ -29,6 +29,12 @@ LAST_BASHO = os.environ.get("SUMO_LAST_BASHO") or "202611"
 MONTHS = (1, 3, 5, 7, 9, 11)
 
 
+def retry_after(error):
+    """429の応答が指定する待ち時間（秒）。読めなければ60秒、長くても300秒。"""
+    value = (error.headers.get("Retry-After") or "").strip() if error.headers else ""
+    return min(int(value), 300) if value.isdigit() else 60
+
+
 def get(path, retries=4):
     # Retry policy matches fetch_data.py, including the 120-second
     # pause and final round: this run is even longer, and one stalled
@@ -49,10 +55,13 @@ def get(path, retries=4):
                 return data
             except Exception as e:
                 last_exc = e
+                code = getattr(e, "code", None)
+                if code == 404:
+                    raise
                 if attempt == retries:
                     break
                 print(f"  retry {attempt+1} for {path}: {e}", file=sys.stderr)
-                time.sleep(1.0 * (attempt + 1))
+                time.sleep(retry_after(e) if code == 429 else 1.0 * (attempt + 1))
     raise last_exc
 
 
@@ -138,7 +147,11 @@ def main():
         try:
             b = get(f"/basho/{bid}")
         except Exception as e:
-            print(f"  basho {bid}: fetch failed ({e}), skipped")
+            # 404（データの無い場所）だけは飛ばす。通信エラーで飛ばすと、
+            # その場所の優勝・三賞が消えたまま保存される。
+            if getattr(e, "code", None) != 404:
+                raise
+            print(f"  basho {bid}: not found, skipped")
             skipped += 1
             continue
         fetched += 1

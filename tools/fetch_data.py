@@ -72,13 +72,14 @@ def _probe_banzuke(bid):
     east/west = null (verified against the real API for 202701/202703
     on 2026-12-07), so presence must be judged by content, not status.
     """
-    url = f"{BASE}/basho/{bid}/banzuke/makuuchi"
+    # 通信エラーや429は「未発表」と区別する。握りつぶすと1つ古い場所を
+    # 対象にしてしまうので、再試行しても駄目なら更新を失敗させる。
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "SumoScope-build/1.0"})
-        with urllib.request.urlopen(req, timeout=20) as r:
-            data = json.load(r)
-    except Exception:
-        return False
+        data = get(f"/basho/{bid}/banzuke/makuuchi")
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return False
+        raise
     return bool(data.get("east") or data.get("west"))
 
 
@@ -129,10 +130,21 @@ def resolve_targets():
     elif os.environ.get("SUMO_AUTO_BASHO"):
         BASHO = detect_latest_basho()
         PREV_BASHO = detect_prev_basho(BASHO)
+        current = str((_load_json("basho.json") or {}).get("date") or "")
+        if re.fullmatch(r"\d{6}", current) and BASHO < current:
+            raise RuntimeError(
+                f"detected basho {BASHO} is older than the data on disk "
+                f"({current}); keeping the existing data")
         print(f"auto-detected basho: {BASHO} (previous: {PREV_BASHO})")
 DIVISIONS = ["makuuchi", "juryo", "makushita", "sandanme", "jonidan", "jonokuchi"]
 DAILY_DIVISIONS = ("makuuchi", "juryo")  # wrestle all 15 days
 INTERVAL = 0.25
+
+def retry_after(error):
+    """429の応答が指定する待ち時間（秒）。読めなければ60秒、長くても300秒。"""
+    value = (error.headers.get("Retry-After") or "").strip() if error.headers else ""
+    return min(int(value), 300) if value.isdigit() else 60
+
 
 def get(path, retries=4):
     # Retry policy, hardened for unattended (GitHub Actions) runs.
@@ -164,17 +176,22 @@ def get(path, retries=4):
                 return data
             except Exception as e:
                 last_exc = e
+                code = getattr(e, "code", None)
+                if code == 404:
+                    raise
                 if attempt == retries:
                     break
                 print(f"  retry {attempt+1} for {path}: {e}", file=sys.stderr)
-                time.sleep(1.0 * (attempt + 1))
+                time.sleep(retry_after(e) if code == 429 else 1.0 * (attempt + 1))
     raise last_exc
 
 
 def save(name, obj):
     p = os.path.join(OUT, name)
-    with open(p, "w", encoding="utf-8") as f:
+    # 一時ファイルに書いてから置き換える（途中で止まっても壊れない）
+    with open(p + ".tmp", "w", encoding="utf-8") as f:
         json.dump(obj, f, ensure_ascii=False, separators=(",", ":"))
+    os.replace(p + ".tmp", p)
     print("saved", name)
 
 
@@ -859,7 +876,7 @@ def fetch_banzuke_slim(basho_id, keep_records_for=None):
         slim = {}
         for side in ("east", "west"):
             rows = []
-            for e in bz.get(side, []):
+            for e in bz.get(side) or []:
                 if keep_records_for and basho_id == keep_records_for:
                     raw_records[e["rikishiID"]] = e.get("record") or []
                 rec = e.get("record") or []
@@ -883,6 +900,8 @@ def fetch_banzuke_slim(basho_id, keep_records_for=None):
                     "wins": wins, "losses": losses, "absences": absences,
                 })
             slim[side] = rows
+        if not slim["east"] and not slim["west"]:
+            raise RuntimeError(f"empty banzuke: {basho_id} {div}")
         out[div] = slim
         print(f"banzuke {basho_id} {div}: E{len(slim['east'])} W{len(slim['west'])}")
     check_banzuke_counts(out, f"basho {basho_id}")
